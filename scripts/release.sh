@@ -113,15 +113,16 @@ git push origin main
 git push origin "$VERSION"
 
 echo "==> Creating GitHub release"
-# Listing first distinguishes a missing release from an API/authentication error.
-RELEASES="$(gh release list --limit 1000 --json tagName --jq '.[].tagName')"
-if echo "$RELEASES" | grep -Fxq "$VERSION"; then
-  ASSETS="$(gh release view "$VERSION" --json assets --jq '.assets[].name')"
+# Query by tag so older releases are found; only a 404 permits creation.
+if ASSETS="$(gh api "repos/{owner}/{repo}/releases/tags/$VERSION" --jq '.assets[].name' 2>&1)"; then
   for asset in main.js manifest.json styles.css; do
     if ! echo "$ASSETS" | grep -Fxq "$asset"; then
       gh release upload "$VERSION" "$asset"
     fi
   done
+elif [[ "$ASSETS" != *"(HTTP 404)"* ]]; then
+  echo "error: unable to inspect existing release: $ASSETS" >&2
+  exit 1
 elif [[ $# -ge 2 ]]; then
   gh release create "$VERSION" main.js manifest.json styles.css \
     --verify-tag --title "$VERSION" --notes-file "$NOTES_FILE"

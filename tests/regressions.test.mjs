@@ -150,6 +150,9 @@ esac
  writeFileSync(join(root, "bin/gh"), `#!/bin/bash
  echo "gh $*" >> "$TEST_LOG"
  if [[ "$1 $2" == "release list" && "$EXISTING_RELEASE" == yes ]]; then echo 1.0.0; fi
+ if [[ "$1" == api ]]; then
+   if [[ "$EXISTING_RELEASE" == yes ]]; then echo main.js; echo manifest.json; else echo "Not Found (HTTP 404)" >&2; exit 1; fi
+ fi
  if [[ "$1 $2" == "release view" ]]; then echo main.js; echo manifest.json; fi
  if [[ "$1 $2" == "release create" ]]; then
    while [[ $# -gt 0 ]]; do if [[ "$1" == --notes-file ]]; then shift; [[ -r "$1" ]] || exit 1; fi; shift; done
@@ -213,4 +216,23 @@ test("auto processing continues after a failed capture and clears busy status", 
  p.drainPendingDumps = async () => {drained = true;};
  await p.autoProcessInbox(); assert.deepEqual(attempted, ["first", "second"]);
  assert.equal(p.processingLock, false); assert.equal(drained, true); assert.doesNotMatch(status, /^Processing/);
+});
+
+test("permanent podcast resolution failures fall back, while transient failures retain captures", async () => {
+ for (const scenario of ["missing-id", "missing-episode", "network"]) {
+ const file = {path: "Dump/inbox/capture.md"}; let synthesized = false, moved = false;
+ const url = scenario === "missing-id" ? "https://podcasts.apple.com/shared" : "https://podcasts.apple.com/id1?i=2";
+ const {default: Plugin} = await load("src/main.ts", {obsidian: {...obsidian, requestUrl: async () => {if(scenario === "network") throw Error("network unavailable"); return {json: {results: []}};}}});
+ const p = new Plugin(); p.settings = {dumpFolder: "Dump", openaiApiKey: "synthetic", apiKey: "synthetic"};
+ p.ensureDumpFolder = async () => {}; p.ensureParentFolder = async () => {}; p.isCliReady = () => false;
+ p.app = {vault: {getFileByPath: () => file, cachedRead: async () => `---\nsource: "${url}"\nstatus: inbox\n---`, adapter: {exists: async () => false}, process: async () => {}, getMarkdownFiles: () => []}, fileManager: {renameFile: async () => {moved = true;}}};
+ p.agent = {clear(){}, run: async () => {synthesized = true;}};
+ if(scenario === "network") {await assert.rejects(p.processInboxFile(file), /network unavailable/); assert.equal(moved, false); assert.equal(synthesized, false);}
+ else {await p.processInboxFile(file); assert.equal(synthesized, true, scenario); assert.equal(moved, true);}
+ }
+});
+test("release retry looks up an existing release directly by tag", () => {
+ const f = releaseFixture(); const result = f.run(["1.0.0"], {EXISTING_RELEASE: "yes"});
+ assert.equal(result.status, 0, result.stderr);
+ const log = readFileSync(f.log, "utf8"); assert.match(log, /gh api .*releases\/tags\/1.0.0/); assert.doesNotMatch(log, /release list/);
 });

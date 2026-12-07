@@ -5,7 +5,7 @@ import { DumpSettingTab } from "./settings";
 import { DumpAgentLoop } from "./agent/loop";
 import { INGEST_PROMPT, QUERY_PROMPT, LINT_PROMPT } from "./agent/prompts";
 import { buildDumpContext } from "./agent/context";
-import { isPodcastURL, resolveApplePodcastsURL } from "./services/apple-podcasts";
+import { isPodcastURL, resolveApplePodcastsURL, PodcastResolutionUnavailableError } from "./services/apple-podcasts";
 import { transcribeAudio } from "./services/transcriber";
 import { detectClis, runViaCli, buildIngestPrompt } from "./services/claude-cli";
 import { DumpModal } from "./ui/DumpModal";
@@ -538,10 +538,18 @@ export default class DumpPlugin extends Plugin {
           ? "Transcription is unavailable for this podcast host. Continuing with agent processing."
           : "Configure the transcription API key for audio transcription. Continuing with agent processing.");
       } else {
-        const episode = await resolveApplePodcastsURL(source);
-        const transcript = await transcribeAudio(episode.audioUrl, this.settings.openaiApiKey, this.settings.whisperModel);
-        content += `\n\n## Transcript\n\n${transcript}`;
-        await this.app.vault.modify(current, content);
+        let episode;
+        try {
+          episode = await resolveApplePodcastsURL(source);
+        } catch (error) {
+          if (!(error instanceof PodcastResolutionUnavailableError)) throw error;
+          new Notice("Podcast audio could not be resolved. Continuing with agent processing.");
+        }
+        if (episode) {
+          const transcript = await transcribeAudio(episode.audioUrl, this.settings.openaiApiKey, this.settings.whisperModel);
+          content += `\n\n## Transcript\n\n${transcript}`;
+          await this.app.vault.modify(current, content);
+        }
       }
     }
 

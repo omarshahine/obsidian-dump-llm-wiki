@@ -1,5 +1,7 @@
 import { requestUrl } from "obsidian";
 
+export class PodcastResolutionUnavailableError extends Error {}
+
 export interface PodcastEpisode {
   title: string;
   podcastName: string;
@@ -20,7 +22,7 @@ export async function resolveApplePodcastsURL(
   const trackMatch = url.match(/i=(\d+)/);
 
   if (!collectionMatch) {
-    throw new Error("Could not extract podcast ID from URL");
+    throw new PodcastResolutionUnavailableError("Could not extract podcast ID from URL");
   }
 
   const collectionId = collectionMatch[1];
@@ -38,7 +40,7 @@ export async function resolveApplePodcastsURL(
         r.trackId === trackId && r.episodeUrl
     );
     if (!episode) {
-      throw new Error(`Episode ${trackId} not found in podcast feed`);
+      throw new PodcastResolutionUnavailableError(`Episode ${trackId} not found in podcast feed`);
     }
     return toEpisode(episode);
   }
@@ -49,7 +51,7 @@ export async function resolveApplePodcastsURL(
       r.kind === "podcast-episode" && r.episodeUrl
   );
   if (!episode) {
-    throw new Error("No episodes with audio URL found");
+    throw new PodcastResolutionUnavailableError("No episodes with audio URL found");
   }
   return toEpisode(episode);
 }
