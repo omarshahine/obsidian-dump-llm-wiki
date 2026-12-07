@@ -1,5 +1,7 @@
 import { requestUrl } from "obsidian";
 
+export class PodcastResolutionUnavailableError extends Error {}
+
 export interface PodcastEpisode {
   title: string;
   podcastName: string;
@@ -20,7 +22,7 @@ export async function resolveApplePodcastsURL(
   const trackMatch = url.match(/i=(\d+)/);
 
   if (!collectionMatch) {
-    throw new Error("Could not extract podcast ID from URL");
+    throw new PodcastResolutionUnavailableError("Could not extract podcast ID from URL");
   }
 
   const collectionId = collectionMatch[1];
@@ -38,7 +40,7 @@ export async function resolveApplePodcastsURL(
         r.trackId === trackId && r.episodeUrl
     );
     if (!episode) {
-      throw new Error(`Episode ${trackId} not found in podcast feed`);
+      throw new PodcastResolutionUnavailableError(`Episode ${trackId} not found in podcast feed`);
     }
     return toEpisode(episode);
   }
@@ -49,7 +51,7 @@ export async function resolveApplePodcastsURL(
       r.kind === "podcast-episode" && r.episodeUrl
   );
   if (!episode) {
-    throw new Error("No episodes with audio URL found");
+    throw new PodcastResolutionUnavailableError("No episodes with audio URL found");
   }
   return toEpisode(episode);
 }
@@ -58,13 +60,15 @@ export async function resolveApplePodcastsURL(
  * Detect if a URL is a podcast that needs special handling.
  */
 export function isPodcastURL(url: string): boolean {
-  const podcastHosts = [
-    "podcasts.apple.com",
-    "open.spotify.com/episode",
-    "overcast.fm",
-    "pocketcasts.com",
-  ];
-  return podcastHosts.some((host) => url.includes(host));
+  try {
+    const parsed = new URL(url);
+    if (!["https:", "http:"].includes(parsed.protocol)) return false;
+    const matchesHost = (host: string) => parsed.hostname === host || parsed.hostname.endsWith(`.${host}`);
+    return ["podcasts.apple.com", "overcast.fm", "pocketcasts.com", "pca.st", "spotify.link"].some(matchesHost)
+      || (matchesHost("open.spotify.com") && /^\/episode\/[^/]+/.test(parsed.pathname));
+  } catch {
+    return false;
+  }
 }
 
 function toEpisode(data: Record<string, unknown>): PodcastEpisode {

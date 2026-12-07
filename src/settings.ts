@@ -165,9 +165,12 @@ export class DumpSettingTab extends PluginSettingTab {
       modelSetting.addButton((btn) =>
         btn.setIcon("refresh-cw").setTooltip("Fetch models from API").onClick(async () => {
           btn.setDisabled(true);
+          const provider = s.apiProvider;
+          const key = s.apiKey;
           try {
-            const fetched = await fetchModelsFromAPI(s.apiProvider, s.apiKey);
-            modelCache.set(s.apiProvider, fetched);
+            const fetched = await fetchModelsFromAPI(provider, key);
+            modelCache.set(provider, fetched);
+            if (s.apiProvider !== provider || s.apiKey !== key) return;
             new Notice(`Loaded ${fetched.length} models`);
             if (!s.apiModel && fetched.length > 0) {
               s.apiModel = fetched[0].value;
@@ -176,6 +179,8 @@ export class DumpSettingTab extends PluginSettingTab {
             this.display();
           } catch (e) {
             new Notice(`Failed: ${e instanceof Error ? e.message : String(e)}`);
+          } finally {
+            btn.setDisabled(false);
           }
         })
       );

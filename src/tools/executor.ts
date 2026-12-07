@@ -45,7 +45,11 @@ export async function executeTool(
 async function ensureParentFolder(app: App, filePath: string): Promise<void> {
   const parentPath = filePath.substring(0, filePath.lastIndexOf("/"));
   if (parentPath && !app.vault.getFolderByPath(parentPath)) {
-    await app.vault.createFolder(parentPath);
+    try {
+      await app.vault.createFolder(parentPath);
+    } catch (error) {
+      if (!app.vault.getFolderByPath(parentPath)) throw error;
+    }
   }
 }
 

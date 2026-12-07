@@ -7,9 +7,8 @@ on:
     branches: [main]
 
 concurrency:
-  # One in-flight run per ref. github.ref is refs/pull/N/merge for PRs and
-  # refs/heads/main for pushes, so PR and main runs never share a group.
-  group: ci-${{ github.ref }}
+  # PRs supersede their own runs; each push keeps its own pending slot.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   # Cancel superseded runs on PRs only. Pushes to main run to completion so the
   # green/red record for every commit on main survives a rapid follow-up push.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -33,7 +32,7 @@ jobs:
         # esbuild strips types without reading them, so `build` proves the
         # bundle links and nothing about the types. `typecheck` is the entry
         # that actually reads them; both run because either can fail alone.
-        check: [build, typecheck]
+        check: [build, typecheck, test]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

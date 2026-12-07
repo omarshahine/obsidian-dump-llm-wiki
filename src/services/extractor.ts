@@ -23,6 +23,14 @@ export async function extractFromURL(url: string): Promise<ExtractedContent> {
   // Parse HTML into a DOM using linkedom (lightweight, no browser needed)
   const { document } = parseHTML(html);
 
+  const baseHref = document.querySelector("base[href]")?.getAttribute("href");
+  let baseURL = url;
+  try { baseURL = new URL(baseHref || url, url).href; } catch { /* use source */ }
+  for (const anchor of document.querySelectorAll("a[href]")) {
+    try { anchor.setAttribute("href", new URL(anchor.getAttribute("href")!, baseURL).href); }
+    catch { /* retain malformed links */ }
+  }
+
   // Extract with Readability
   const reader = new Readability(document as unknown as Document);
   const article = reader.parse();
