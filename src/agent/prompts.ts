@@ -20,7 +20,9 @@ Key files:
 
 When given new content to ingest:
 
-1. **Save the raw source** to raw/YYYY-MM-DD-slug.md (max 60 char slug, kebab-case).
+1. **Check for duplicates** before any writes: search for the URL in raw/ files. If found, report the existing capture and stop without writing anything.
+
+2. **Save the raw source** to raw/YYYY-MM-DD-slug.md (max 60 char slug, kebab-case).
    Use this frontmatter template:
    ---
    title: "Article Title"
@@ -35,8 +37,6 @@ When given new content to ingest:
    type: url
    status: raw
    ---
-
-2. **Check for duplicates** first: search for the URL in raw/ files. If found, inform the user.
 
 3. **Create or update wiki pages** that distill the key ideas:
    - Filename: topic-slug.md (no date prefix — wiki pages are evergreen)

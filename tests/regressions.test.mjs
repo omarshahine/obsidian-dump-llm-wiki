@@ -1,0 +1,184 @@
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { build } from "esbuild";
+import { createRequire } from "node:module";
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+const baseline = process.env.TEST_BASELINE;
+const temporaryDirectories = [];
+after(() => { if (process.platform === "darwin") for (const path of temporaryDirectories) execFileSync("trash", [path]); });
+function source(path) { return baseline ? execFileSync("git", ["show", `${baseline}:${path}`], {encoding: "utf8"}) : readFileSync(path, "utf8"); }
+const require = createRequire(import.meta.url);
+async function load(entry, mocks = {}) {
+  const result = await build({entryPoints: [entry], bundle: true, platform: "node", format: "cjs", write: false,
+    external: ["obsidian", ...Object.keys(mocks)],
+    plugins: baseline ? [{name: "baseline", setup(build) {build.onLoad({filter: /\.ts$/}, args => ({contents: source(relative(process.cwd(), args.path)), loader: "ts"}));}}] : []});
+  const module = {exports: {}};
+  new Function("require", "module", "exports", result.outputFiles[0].text)((name) => name in mocks ? mocks[name] : name === "obsidian" ? {} : require(name), module, module.exports);
+  return module.exports;
+}
+test("podcast URLs require an exact supported hostname and episode path", async () => {
+  const { isPodcastURL } = await load("src/services/apple-podcasts.ts");
+  for (const url of ["https://example.com/podcasts.apple.com", "https://podcasts.apple.com.example.com/a", "invalid podcasts.apple.com", "https://open.spotify.com/show/a"]) assert.equal(isPodcastURL(url), false, url);
+  for (const url of ["https://podcasts.apple.com/episode", "https://open.spotify.com/episode/a", "https://overcast.fm/a"]) assert.equal(isPodcastURL(url), true, url);
+});
+test("folder creation races allow both files but propagate real errors", async () => {
+  class TFile {}
+  const { executeTool } = await load("src/tools/executor.ts", {obsidian: {TFile, normalizePath: x => x}});
+  let folder = false;
+  const app = {vault: {getFolderByPath: () => folder, getFileByPath: () => null, createFolder: async () => {folder = true; throw Error("already exists");}, create: async () => {}}};
+  assert.equal((await executeTool(app, "create_file", {path: "folder/a.md"}, "folder")).isError, false);
+  folder = false; app.vault.createFolder = async () => {throw Error("denied");};
+  assert.match((await executeTool(app, "create_file", {path: "folder/a.md"}, "folder")).result, /denied/);
+});
+test("ingest checks duplicates before saving and stops on a match", async () => {
+ const {INGEST_PROMPT} = await load("src/agent/prompts.ts");
+ assert.ok(INGEST_PROMPT.indexOf("**Check for duplicates**") < INGEST_PROMPT.indexOf("**Save the raw source**"));
+ assert.match(INGEST_PROMPT, /stop/i);
+});
+test("push CI groups are unique while PR groups remain ref based", () => {
+ const workflow = source(".github/workflows/ci.yml");
+ assert.match(workflow, /group:.*github.event_name.*github.ref.*github.run_id/);
+});
+
+const obsidian = {Plugin: class {}, Modal: class {}, PluginSettingTab: class {}, Notice: class {}, TFile: class {}, normalizePath: x => x};
+async function plugin() {const {default: Plugin} = await load("src/main.ts", {obsidian}); const p = new Plugin(); p.app = {vault: {on: () => {}}}; p.registerEvent = () => {}; p.registerInterval = () => {}; return p;}
+test("disabled startup processing registers no timer", async () => {
+ const p = await plugin(); p.settings = {autoProcessDelay: 0};
+ const previous = globalThis.window; let timers = 0;
+ globalThis.window = {setTimeout: () => {timers++;}};
+ try {p.setupInboxWatcher(); assert.equal(timers, 0);} finally {globalThis.window = previous;}
+});
+test("captures are persisted even while processing is locked", async () => {
+ const p = await plugin(); let writes = 0; p.settings = {dumpFolder: "Dump"}; p.processingLock = true;
+ p.ensureDumpFolder = async () => {}; p.ensureParentFolder = async () => {}; p.setStatus = () => {};
+ p.app.vault = {getFileByPath: () => null, create: async () => {writes++;}};
+ await p.runDump("synthetic capture"); assert.equal(writes, 1);
+});
+test("relative article links honor the source and HTML base", async () => {
+ const body = "This is a synthetic article sentence with enough content for extraction. ".repeat(15);
+ for (const base of ["", '<base href="https://example.org/docs/">']) {
+ const {extractFromURL} = await load("src/services/extractor.ts", {obsidian: {requestUrl: async () => ({text: `<html><head><title>Article</title>${base}</head><body><article><p>${body}<a href="../target">Target</a></p></article></body></html>`})}});
+ const article = await extractFromURL("https://example.com/news/item");
+ assert.ok(article.content.includes(base ? "https://example.org/target" : "https://example.com/target"), article.content);
+ }
+});
+test("both modals ignore composing Enter but allow ordinary Enter and buttons", async () => {
+ for (const name of ["Dump", "Query"]) {
+ let keydown, change, click, submitted = 0;
+ const widget = new Proxy({}, {get: (_, key) => key === "inputEl" ? {style: {}, focus() {}, addEventListener: (_, cb) => {keydown = cb;}} : (...args) => {if(key === "onChange") change = args[0]; if(key === "onClick") click = args[0]; return widget;}});
+ class Setting {setName(){return this;} setDesc(){return this;} addText(cb){cb(widget);return this;} addButton(cb){cb(widget);return this;}}
+ class Modal {contentEl = {createEl(){}, empty(){}}; close(){}}
+ const module = await load(`src/ui/${name}Modal.ts`, {obsidian: {Modal, Setting}});
+ const modal = new module[`${name}Modal`]({}, () => submitted++); modal.onOpen(); change("synthetic");
+ keydown({key: "Enter", isComposing: true}); assert.equal(submitted, 0);
+ keydown({key: "Enter", isComposing: false}); assert.equal(submitted, 1); click(); assert.equal(submitted, 2);
+ }
+});
+
+test("interrupted tool batches pair every call with a result", async () => {
+ const {DumpAgentLoop} = await load("src/agent/loop.ts", {"../api/client": {sendMessage: async () => ({content: [{type: "tool_use", id: "one", name: "first", input: {}}, {type: "tool_use", id: "two", name: "second", input: {}}]})}, "../api/openai": {clearOpenAIState() {}}, "../tools/executor": {executeTool: async () => ({result: "completed", isError: false})}});
+ const loop = new DumpAgentLoop({}, {maxIterations: 2});
+ await loop.run("synthetic", "system", {onThinking(){}, onResponse(){}, onError(){}, onToolCall(){}, onToolResult(){loop.abort();}});
+ const results = loop.messages.at(-1).content;
+ assert.deepEqual(results.map(x => x.tool_use_id), ["one", "two"]);
+ assert.equal(results[0].content, "completed"); assert.equal(results[1].is_error, true);
+});
+test("tool exceptions produce matching error results and complete the batch", async () => {
+ let calls = 0;
+ const {DumpAgentLoop} = await load("src/agent/loop.ts", {"../api/client": {sendMessage: async () => ({content: calls++ ? [{type: "text", text: "done"}] : [{type: "tool_use", id: "failed", name: "first", input: {}}]})}, "../api/openai": {clearOpenAIState() {}}, "../tools/executor": {executeTool: async () => {throw Error("synthetic failure");}}});
+ const loop = new DumpAgentLoop({}, {});
+ await loop.run("synthetic", "system", {onThinking(){}, onResponse(){}, onError(){}, onToolCall(){}, onToolResult(){}});
+ assert.equal(loop.messages[2].content[0].is_error, true);
+ assert.equal(loop.messages[2].content[0].tool_use_id, "failed");
+});
+test("model refresh never changes a newly selected provider or key", async () => {
+ let resolve, refresh;
+ const request = new Promise(r => resolve = r);
+ const widget = new Proxy({}, {get: (_, key) => key === "inputEl" ? {style: {}} : (...args) => {if(key === "onClick") refresh = args[0]; return widget;}});
+ class Setting { constructor(){this.name = "";} setName(name){this.name=name;return this;} setDesc(){return this;} addDropdown(cb){cb(widget);return this;} addText(cb){cb(widget);return this;} addButton(cb){if(this.name === "Model") cb(widget);return this;} addToggle(cb){cb(widget);return this;}}
+ const {DumpSettingTab} = await load("src/settings.ts", {obsidian: {...obsidian, Setting, requestUrl: () => request}});
+ const p = {settings: {apiProvider: "anthropic", apiKey: "synthetic", apiModel: "", primaryCli: "none"}, cliStatus: {}, saveSettings: async () => {}};
+ const tab = new DumpSettingTab({}, p); tab.containerEl = {empty(){}, createEl(){}}; tab.display();
+ const done = refresh(); p.settings.apiProvider = "openai"; p.settings.apiKey = "replacement";
+ resolve({json: {data: [{type: "model", id: "synthetic-model"}]}}); await done;
+ assert.equal(p.settings.apiModel, "");
+});
+test("CLI preserves Unicode split across stdout chunks", async () => {
+ const proc = new EventEmitter(); proc.stdout = new PassThrough(); proc.stderr = new PassThrough(); proc.kill = () => {};
+ const {runViaCli} = await load("src/services/claude-cli.ts", {child_process: {spawn: () => proc}});
+ const result = runViaCli("claude", "/synthetic", "synthetic");
+ const bytes = Buffer.from(JSON.stringify({result: "hello 🌍"})); const split = bytes.indexOf(Buffer.from("🌍")) + 1;
+ proc.stdout.write(bytes.subarray(0, split)); proc.stdout.write(bytes.subarray(split)); proc.emit("close", 0);
+ assert.equal((await result).output, "hello 🌍");
+});
+test("podcast transcription runs before synthesis and failures retain the inbox capture", async () => {
+ for (const fail of [false, true]) {
+ const calls = []; let content = '---\nsource: "https://podcasts.apple.com/episode/id1?i=2"\nstatus: inbox\n---';
+ const {default: Plugin} = await load("src/main.ts", {obsidian, "./services/apple-podcasts": {isPodcastURL: () => true, resolveApplePodcastsURL: async () => ({audioUrl: "https://example.com/audio.mp3"})}, "./services/transcriber": {transcribeAudio: async () => {calls.push("transcribe"); if(fail) throw Error("transcription failed"); return "Synthetic transcript";}}});
+ const p = new Plugin(); const file = {path: "Dump/inbox/capture.md"}; p.settings = {dumpFolder: "Dump", openaiApiKey: "synthetic", apiKey: "synthetic"}; p.ensureDumpFolder = async () => {}; p.ensureParentFolder = async () => {}; p.isCliReady = () => false;
+ p.app = {vault: {getFileByPath: () => file, cachedRead: async () => content, modify: async (_, text) => {content = text;}, adapter: {exists: async () => false}, process: async () => {}, getMarkdownFiles: () => []}, fileManager: {renameFile: async () => calls.push("move")}};
+ p.agent = {clear(){}, run: async () => calls.push("synthesize")};
+ if(fail) {await assert.rejects(p.processInboxFile(file), /transcription failed/); assert.deepEqual(calls, ["transcribe"]); assert.match(content, /status: inbox/);}
+ else {await p.processInboxFile(file); assert.deepEqual(calls, ["transcribe", "move", "synthesize"]); assert.match(content, /Synthetic transcript/);}
+ }
+});
+
+function releaseFixture() {
+ const root = mkdtempSync(join(tmpdir(), "wiki-release-test-"));
+ temporaryDirectories.push(root);
+ mkdirSync(join(root, "scripts")); mkdirSync(join(root, "bin")); mkdirSync(join(root, "caller"));
+ writeFileSync(join(root, "scripts/release.sh"), source("scripts/release.sh"));
+ writeFileSync(join(root, "manifest.json"), JSON.stringify({version: "1.0.0", minAppVersion: "1.7.0"}));
+ writeFileSync(join(root, "package.json"), JSON.stringify({version: "1.0.0"})); writeFileSync(join(root, "versions.json"), "{}");
+ writeFileSync(join(root, "styles.css"), ""); writeFileSync(join(root, "caller/notes.md"), "Synthetic release notes");
+ const git = `#!/bin/bash
+case "$*" in
+ "status --porcelain"|"diff --cached --quiet"|"ls-remote "*) exit 0;;
+ "rev-parse refs/tags/1.0.0") exit 0;;
+ "rev-parse refs/tags/1.0.0^{commit}"|"rev-parse HEAD") echo synthetic-commit;;
+ "symbolic-ref --short HEAD") echo main;;
+ *) echo "git $*" >> "$TEST_LOG";;
+esac
+`;
+ writeFileSync(join(root, "bin/git"), git, {mode: 0o755});
+ writeFileSync(join(root, "bin/npm"), '#!/bin/bash\necho bundle > main.js\n', {mode: 0o755});
+ writeFileSync(join(root, "bin/gh"), `#!/bin/bash
+ echo "gh $*" >> "$TEST_LOG"
+ if [[ "$1 $2" == "release list" && "$EXISTING_RELEASE" == yes ]]; then echo 1.0.0; fi
+ if [[ "$1 $2" == "release view" ]]; then echo main.js; echo manifest.json; fi
+ if [[ "$1 $2" == "release create" ]]; then
+   while [[ $# -gt 0 ]]; do if [[ "$1" == --notes-file ]]; then shift; [[ -r "$1" ]] || exit 1; fi; shift; done
+ fi
+`, {mode: 0o755});
+ const log = join(root, "calls.log"); writeFileSync(log, "");
+ const run = (args, extra = {}) => spawnSync("bash", [join(root, "scripts/release.sh"), ...args], {cwd: join(root, "caller"), encoding: "utf8", env: {...process.env, PATH: `${join(root, "bin")}:${process.env.PATH}`, TEST_LOG: log, ...extra}});
+ return {root, log, run};
+}
+test("release rejects missing notes before touching refs", () => {
+ const f = releaseFixture(); const result = f.run(["1.0.0", "missing.md"]);
+ assert.notEqual(result.status, 0); assert.match(result.stderr, /notes must be a readable file/); assert.equal(readFileSync(f.log, "utf8"), "");
+});
+test("release resumes the verified tag and resolves notes from caller directory", () => {
+ const f = releaseFixture(); const result = f.run(["1.0.0", "notes.md"]);
+ assert.equal(result.status, 0, result.stderr); const log = readFileSync(f.log, "utf8");
+ assert.match(log, /--notes-file .*caller\/notes.md/); assert.doesNotMatch(log, /git tag/);
+});
+test("release retry uploads only missing assets", () => {
+ const f = releaseFixture(); const result = f.run(["1.0.0"], {EXISTING_RELEASE: "yes"});
+ assert.equal(result.status, 0, result.stderr); const log = readFileSync(f.log, "utf8");
+ assert.match(log, /release upload 1.0.0 styles.css/); assert.doesNotMatch(log, /release create|release upload 1.0.0 main.js/);
+});
+test("all inbox worker completion paths drain accepted captures", async () => {
+ for (const method of ["autoProcessInbox", "processExistingInbox"]) {
+ const p = await plugin(); let drained = false;
+ p.settings = {apiKey: "synthetic", maxFilesPerSession: 3}; p.isCliReady = () => false;
+ p.ensureDumpFolder = async () => {}; p.setStatus = () => {}; p.getInboxFiles = () => [{basename: "synthetic"}];
+ p.processInboxFile = async () => {}; p.drainPendingDumps = async () => {drained = true;};
+ await p[method](); assert.equal(drained, true, method);
+ }
+});

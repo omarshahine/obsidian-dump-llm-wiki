@@ -58,13 +58,14 @@ export async function resolveApplePodcastsURL(
  * Detect if a URL is a podcast that needs special handling.
  */
 export function isPodcastURL(url: string): boolean {
-  const podcastHosts = [
-    "podcasts.apple.com",
-    "open.spotify.com/episode",
-    "overcast.fm",
-    "pocketcasts.com",
-  ];
-  return podcastHosts.some((host) => url.includes(host));
+  try {
+    const parsed = new URL(url);
+    if (!["https:", "http:"].includes(parsed.protocol)) return false;
+    return ["podcasts.apple.com", "overcast.fm", "pocketcasts.com"].includes(parsed.hostname)
+      || (parsed.hostname === "open.spotify.com" && /^\/episode\/[^/]+/.test(parsed.pathname));
+  } catch {
+    return false;
+  }
 }
 
 function toEpisode(data: Record<string, unknown>): PodcastEpisode {

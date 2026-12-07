@@ -105,18 +105,25 @@ export class DumpAgentLoop {
       const resultBlocks: ContentBlock[] = [];
 
       for (const tc of toolCalls) {
-        if (this.aborted) return;
+        if (this.aborted) {
+          resultBlocks.push({ type: "tool_result", tool_use_id: tc.id, content: "Skipped: operation interrupted.", is_error: true });
+          continue;
+        }
 
         callbacks.onToolCall(tc.name!, tc.input!);
 
-        const result = await executeTool(
-          this.app,
-          tc.name!,
-          tc.input!,
-          this.settings.dumpFolder,
-          this.settings.xBearerToken
-        );
-
+        let result;
+        try {
+          result = await executeTool(
+            this.app,
+            tc.name!,
+            tc.input!,
+            this.settings.dumpFolder,
+            this.settings.xBearerToken
+          );
+        } catch (error) {
+          result = { result: error instanceof Error ? error.message : String(error), isError: true };
+        }
         callbacks.onToolResult(tc.name!, result);
 
         resultBlocks.push({
@@ -129,6 +136,7 @@ export class DumpAgentLoop {
 
       // Append tool results as user message
       this.messages.push({ role: "user", content: resultBlocks });
+      if (this.aborted) return;
     }
 
     callbacks.onError(

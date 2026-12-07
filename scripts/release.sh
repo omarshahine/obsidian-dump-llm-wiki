@@ -17,6 +17,14 @@ set -euo pipefail
 
 VERSION="${1:-}"
 NOTES_FILE="${2:-}"
+# Resolve and validate before changing directories or touching release state.
+if [[ $# -ge 2 ]]; then
+  if [[ ! -f "$NOTES_FILE" || ! -r "$NOTES_FILE" ]]; then
+    echo "error: notes must be a readable file" >&2
+    exit 1
+  fi
+  NOTES_FILE="$(cd "$(dirname "$NOTES_FILE")" && pwd)/$(basename "$NOTES_FILE")"
+fi
 
 if [[ -z "$VERSION" ]]; then
   echo "error: version required. usage: $0 <version> [notes-file]" >&2
@@ -37,11 +45,34 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
-if git rev-parse "$VERSION" >/dev/null 2>&1; then
-  echo "error: tag $VERSION already exists." >&2
+RESUMING=false
+if git rev-parse "refs/tags/$VERSION" >/dev/null 2>&1; then
+  if [[ "$(git rev-parse "refs/tags/$VERSION^{commit}")" != "$(git rev-parse HEAD)" ]] ||
+     [[ "$(node -p "require('./manifest.json').version")" != "$VERSION" ]] ||
+     [[ "$(node -p "require('./package.json').version")" != "$VERSION" ]]; then
+    echo "error: existing tag does not identify the intended release commit" >&2
+    exit 1
+  fi
+  RESUMING=true
+fi
+if [[ "$(git symbolic-ref --short HEAD)" != main ]]; then
+  echo "error: releases must run on main" >&2
   exit 1
 fi
+REMOTE_TAG="$(git ls-remote origin "refs/tags/$VERSION" "refs/tags/$VERSION^{}")"
+if [[ -n "$REMOTE_TAG" ]]; then
+  if [[ "$RESUMING" != true ]]; then
+    echo "error: remote tag exists without a verified local release tag" >&2
+    exit 1
+  fi
+  REMOTE_COMMIT="$(echo "$REMOTE_TAG" | awk 'END {print $1}')"
+  if [[ "$REMOTE_COMMIT" != "$(git rev-parse HEAD)" ]]; then
+    echo "error: remote tag does not identify the intended release commit" >&2
+    exit 1
+  fi
+fi
 
+if [[ "$RESUMING" != true ]]; then
 echo "==> Bumping to $VERSION"
 
 MIN_APP_VERSION="$(node -p "require('./manifest.json').minAppVersion")"
@@ -59,6 +90,8 @@ node -e "
   fs.writeFileSync('versions.json', JSON.stringify(v, null, 2) + '\n');
 "
 
+fi
+
 echo "==> Building"
 npm run build >/dev/null
 
@@ -66,26 +99,35 @@ for f in main.js manifest.json styles.css; do
   [[ -f "$f" ]] || { echo "error: missing release asset $f" >&2; exit 1; }
 done
 
-echo "==> Committing & tagging"
-git add manifest.json package.json versions.json
-if ! git diff --cached --quiet; then
-  git commit -m "Release $VERSION"
-else
-  echo "    (version files already at $VERSION, skipping commit)"
+if [[ "$RESUMING" != true ]]; then
+  echo "==> Committing & tagging"
+  git add manifest.json package.json versions.json
+  if ! git diff --cached --quiet; then
+    git commit -m "Release $VERSION"
+  fi
+  git tag -a "$VERSION" -m "Release $VERSION"
 fi
-git tag -a "$VERSION" -m "Release $VERSION"
 
 echo "==> Pushing"
 git push origin main
 git push origin "$VERSION"
 
 echo "==> Creating GitHub release"
-if [[ -n "$NOTES_FILE" && -f "$NOTES_FILE" ]]; then
+# Listing first distinguishes a missing release from an API/authentication error.
+RELEASES="$(gh release list --limit 1000 --json tagName --jq '.[].tagName')"
+if echo "$RELEASES" | grep -Fxq "$VERSION"; then
+  ASSETS="$(gh release view "$VERSION" --json assets --jq '.assets[].name')"
+  for asset in main.js manifest.json styles.css; do
+    if ! echo "$ASSETS" | grep -Fxq "$asset"; then
+      gh release upload "$VERSION" "$asset"
+    fi
+  done
+elif [[ $# -ge 2 ]]; then
   gh release create "$VERSION" main.js manifest.json styles.css \
-    --title "$VERSION" --notes-file "$NOTES_FILE"
+    --verify-tag --title "$VERSION" --notes-file "$NOTES_FILE"
 else
   gh release create "$VERSION" main.js manifest.json styles.css \
-    --title "$VERSION" --generate-notes
+    --verify-tag --title "$VERSION" --generate-notes
 fi
 
 echo "==> Done: https://github.com/omarshahine/obsidian-dump-llm-wiki/releases/tag/$VERSION"

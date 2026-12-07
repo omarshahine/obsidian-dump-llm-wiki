@@ -139,15 +139,29 @@ export default class DumpPlugin extends Plugin {
 
   private pendingDumps: string[] = [];
 
+  private async drainPendingDumps(): Promise<void> {
+    if (this.processingLock) return;
+    const path = this.pendingDumps.shift();
+    if (!path) return;
+    this.setStatus(`Processing (${this.pendingDumps.length} waiting)...`);
+    this.processingLock = true;
+    try {
+      const file = this.app.vault.getFileByPath(path);
+      if (file) {
+        await this.processInboxFile(file);
+        this.filesProcessedThisSession++;
+      }
+    } catch (error) {
+      new Notice(`Dump: Error — ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      this.processingLock = false;
+      if (this.pendingDumps.length > 0) await this.drainPendingDumps();
+      else this.setStatus("Done.");
+    }
+  }
+
   private async runDump(input: string): Promise<void> {
     console.log("Dump: runDump called with:", input);
-
-    if (this.processingLock) {
-      // Queue it instead of dropping it
-      this.pendingDumps.push(input);
-      this.setStatus(`Queued (${this.pendingDumps.length} waiting)...`);
-      return;
-    }
 
     await this.ensureDumpFolder();
     const inputType = detectInputType(input);
@@ -174,7 +188,7 @@ export default class DumpPlugin extends Plugin {
 
     const fileContent = [
       "---",
-      inputType === "url" ? `source: "${input}"` : "",
+      inputType !== "text" ? `source: "${input}"` : "",
       `captured: ${date}`,
       "tags:",
       "  - dump",
@@ -202,29 +216,8 @@ export default class DumpPlugin extends Plugin {
       return;
     }
 
-    this.processingLock = true;
-    try {
-      const inboxFile = this.app.vault.getFileByPath(inboxPath);
-      console.log("Dump: Found inbox file?", !!inboxFile);
-      if (inboxFile) {
-        await this.processInboxFile(inboxFile);
-        this.filesProcessedThisSession++;
-        console.log("Dump: Processing complete");
-      }
-    } catch (e) {
-      console.error("Dump: Processing error:", e);
-      new Notice(`Dump: Error — ${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      this.processingLock = false;
-      // Process next queued dump if any
-      if (this.pendingDumps.length > 0) {
-        const next = this.pendingDumps.shift()!;
-        this.setStatus(`Processing next (${this.pendingDumps.length} queued)...`);
-        this.runDump(next);
-      } else {
-        this.setStatus("Done.");
-      }
-    }
+    this.pendingDumps.push(inboxPath);
+    await this.drainPendingDumps();
   }
 
   private async runQuery(question: string): Promise<void> {
@@ -419,7 +412,7 @@ export default class DumpPlugin extends Plugin {
     );
 
     // Delayed auto-process: wait N minutes after boot, then process up to maxFilesPerSession
-    const delayMs = (this.settings.autoProcessDelay || 5) * 60 * 1000;
+    const delayMs = (this.settings.autoProcessDelay ?? 5) * 60 * 1000;
     if (delayMs > 0) {
       this.registerInterval(
         window.setTimeout(() => {
@@ -460,8 +453,11 @@ export default class DumpPlugin extends Plugin {
       } else {
         this.setStatus(""); 
       }
+    } catch (error) {
+      new Notice(`Dump: Error — ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       this.processingLock = false;
+      await this.drainPendingDumps();
     }
   }
 
@@ -504,8 +500,11 @@ export default class DumpPlugin extends Plugin {
       } else {
         this.setStatus("Done."); 
       }
+    } catch (error) {
+      new Notice(`Dump: Error — ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       this.processingLock = false;
+      await this.drainPendingDumps();
     }
   }
 
@@ -521,10 +520,22 @@ export default class DumpPlugin extends Plugin {
     const current = this.app.vault.getFileByPath(file.path);
     if (!current) return;
 
-    const content = await this.app.vault.cachedRead(current);
+    let content = await this.app.vault.cachedRead(current);
     if (!content.includes("status: inbox")) return;
 
     console.log(`Dump: Processing ${current.basename}`);
+
+    const source = content.match(/^source: "(.*)"$/m)?.[1];
+    if (source && isPodcastURL(source) && !content.includes("\n## Transcript\n")) {
+      if (new URL(source).hostname !== "podcasts.apple.com") {
+        throw new Error("This podcast host is not supported for transcription. Capture retained for retry.");
+      }
+      if (!this.settings.openaiApiKey) throw new Error("Configure the transcription API key. Capture retained for retry.");
+      const episode = await resolveApplePodcastsURL(source);
+      const transcript = await transcribeAudio(episode.audioUrl, this.settings.openaiApiKey, this.settings.whisperModel);
+      content += `\n\n## Transcript\n\n${transcript}`;
+      await this.app.vault.modify(current, content);
+    }
 
     // Determine where the raw file should go
     const rawPath = normalizePath(current.path.replace("/inbox/", "/raw/"));

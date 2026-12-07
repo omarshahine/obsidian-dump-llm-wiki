@@ -101,11 +101,14 @@ async function runClaudeCli(
       stdio: ["ignore", "pipe", "pipe"],
     });
 
+    proc.stdout.setEncoding("utf8");
+    proc.stderr.setEncoding("utf8");
+
     let stdout = "";
     let stderr = "";
 
-    proc.stdout.on("data", (data: Buffer) => { stdout += data.toString(); });
-    proc.stderr.on("data", (data: Buffer) => { stderr += data.toString(); });
+    proc.stdout.on("data", (data: string) => { stdout += data; });
+    proc.stderr.on("data", (data: string) => { stderr += data; });
 
     // Timeout
     const timeout = setTimeout(() => {

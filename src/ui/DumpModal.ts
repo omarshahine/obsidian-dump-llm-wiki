@@ -30,7 +30,7 @@ export class DumpModal extends Modal {
         setTimeout(() => text.inputEl.focus(), 50);
         // Submit on Enter
         text.inputEl.addEventListener("keydown", (e) => {
-          if (e.key === "Enter" && this.input.trim()) {
+          if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && this.input.trim()) {
             this.close();
             this.onSubmit(this.input.trim());
           }
