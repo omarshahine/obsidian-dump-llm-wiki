@@ -443,8 +443,12 @@ export default class DumpPlugin extends Plugin {
           break;
         }
         console.log(`Dump: Processing ${inboxFiles[i].basename} (${i + 1}/${toProcess})`);
-        await this.processInboxFile(inboxFiles[i]);
-        this.filesProcessedThisSession++;
+        try {
+          await this.processInboxFile(inboxFiles[i]);
+          this.filesProcessedThisSession++;
+        } catch (error) {
+          new Notice(`Dump: Error — ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
 
       const remaining = this.getInboxFiles().length;
@@ -527,14 +531,18 @@ export default class DumpPlugin extends Plugin {
 
     const source = content.match(/^source: "(.*)"$/m)?.[1];
     if (source && isPodcastURL(source) && !content.includes("\n## Transcript\n")) {
-      if (new URL(source).hostname !== "podcasts.apple.com") {
-        throw new Error("This podcast host is not supported for transcription. Capture retained for retry.");
+      const host = new URL(source).hostname;
+      const supportsTranscription = host === "podcasts.apple.com" || host.endsWith(".podcasts.apple.com");
+      if (!supportsTranscription || !this.settings.openaiApiKey) {
+        new Notice(!supportsTranscription
+          ? "Transcription is unavailable for this podcast host. Continuing with agent processing."
+          : "Configure the transcription API key for audio transcription. Continuing with agent processing.");
+      } else {
+        const episode = await resolveApplePodcastsURL(source);
+        const transcript = await transcribeAudio(episode.audioUrl, this.settings.openaiApiKey, this.settings.whisperModel);
+        content += `\n\n## Transcript\n\n${transcript}`;
+        await this.app.vault.modify(current, content);
       }
-      if (!this.settings.openaiApiKey) throw new Error("Configure the transcription API key. Capture retained for retry.");
-      const episode = await resolveApplePodcastsURL(source);
-      const transcript = await transcribeAudio(episode.audioUrl, this.settings.openaiApiKey, this.settings.whisperModel);
-      content += `\n\n## Transcript\n\n${transcript}`;
-      await this.app.vault.modify(current, content);
     }
 
     // Determine where the raw file should go

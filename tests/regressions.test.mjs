@@ -182,3 +182,35 @@ test("all inbox worker completion paths drain accepted captures", async () => {
  await p[method](); assert.equal(drained, true, method);
  }
 });
+
+test("prewritten raw captures are excluded from duplicate detection", async () => {
+ const {INGEST_PROMPT} = await load("src/agent/prompts.ts");
+ assert.match(INGEST_PROMPT, /exclude the current source file/i);
+ assert.match(INGEST_PROMPT, /already exists.*do not create.*continue/is);
+});
+test("podcast share URLs and supported subdomains retain podcast handling", async () => {
+ const {isPodcastURL} = await load("src/services/apple-podcasts.ts");
+ for (const url of ["https://www.pocketcasts.com/episode/a", "https://www.overcast.fm/a", "https://pca.st/a", "https://spotify.link/a", "https://www.open.spotify.com/episode/a"]) assert.equal(isPodcastURL(url), true, url);
+ for (const url of ["https://notpocketcasts.com/a", "https://pca.st.example.com/a"]) assert.equal(isPodcastURL(url), false, url);
+});
+test("unsupported podcast hosts and missing transcription keys still reach the agent", async () => {
+ for (const source of ["https://overcast.fm/a", "https://podcasts.apple.com/episode/id1?i=2"]) {
+ const {default: Plugin} = await load("src/main.ts", {obsidian});
+ const p = new Plugin(); let synthesized = false;
+ const file = {path: "Dump/inbox/capture.md"};
+ p.settings = {dumpFolder: "Dump", apiKey: "synthetic", openaiApiKey: ""};
+ p.ensureDumpFolder = async () => {}; p.ensureParentFolder = async () => {}; p.isCliReady = () => false;
+ p.app = {vault: {getFileByPath: () => file, cachedRead: async () => `---\nsource: "${source}"\nstatus: inbox\n---`, adapter: {exists: async () => false}, process: async () => {}, getMarkdownFiles: () => []}, fileManager: {renameFile: async () => {}}};
+ p.agent = {clear(){}, run: async () => {synthesized = true;}};
+ await p.processInboxFile(file); assert.equal(synthesized, true, source);
+ }
+});
+test("auto processing continues after a failed capture and clears busy status", async () => {
+ const p = await plugin(); let status = "", attempted = [], drained = false;
+ p.settings = {apiKey: "synthetic", maxFilesPerSession: 3}; p.isCliReady = () => false;
+ p.setStatus = text => {status = text;}; p.getInboxFiles = () => [{basename: "first"}, {basename: "second"}];
+ p.processInboxFile = async file => {attempted.push(file.basename); if(file.basename === "first") throw Error("synthetic failure");};
+ p.drainPendingDumps = async () => {drained = true;};
+ await p.autoProcessInbox(); assert.deepEqual(attempted, ["first", "second"]);
+ assert.equal(p.processingLock, false); assert.equal(drained, true); assert.doesNotMatch(status, /^Processing/);
+});
