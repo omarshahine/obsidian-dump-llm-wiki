@@ -31,9 +31,22 @@ export async function extractFromURL(url: string): Promise<ExtractedContent> {
     catch { /* retain malformed links */ }
   }
 
-  for (const image of document.querySelectorAll("img[src]")) {
-    try { image.setAttribute("src", new URL(image.getAttribute("src")!, baseURL).href); }
-    catch { /* retain malformed image sources */ }
+  for (const image of document.querySelectorAll("img, figure, source")) {
+    for (const attribute of ["src", "data-src", "data-original"]) {
+      const value = image.getAttribute(attribute);
+      if (!value) continue;
+      try { image.setAttribute(attribute, new URL(value, baseURL).href); }
+      catch { /* retain malformed image sources */ }
+    }
+    for (const attribute of ["srcset", "data-srcset"]) {
+      const value = image.getAttribute(attribute);
+      if (!value) continue;
+      image.setAttribute(attribute, value.replace(/(\S+)(\s+[\d.]+[xw])?(\s*(?:,|$))/g,
+        (match, source: string, descriptor = "", separator = "") => {
+          try { return new URL(source, baseURL).href + descriptor + separator; }
+          catch { return match; }
+        }));
+    }
   }
 
   // Extract with Readability
@@ -54,7 +67,7 @@ export async function extractFromURL(url: string): Promise<ExtractedContent> {
   }
 
   // Convert Readability HTML output to simple markdown-ish text
-  const markdownContent = htmlToMarkdown(article.content || article.textContent);
+  const markdownContent = htmlToMarkdown(article.content || article.textContent, baseURL);
 
   return {
     title: article.title || document.title || hostname,
@@ -70,7 +83,7 @@ export async function extractFromURL(url: string): Promise<ExtractedContent> {
  * Simple HTML to markdown conversion for article content.
  * Not perfect, but good enough for raw source storage.
  */
-function htmlToMarkdown(html: string): string {
+function htmlToMarkdown(html: string, baseURL: string): string {
   return html
     // Headers
     .replace(/<h1[^>]*>(.*?)<\/h1>/gi, "# $1\n\n")
@@ -100,11 +113,13 @@ function htmlToMarkdown(html: string): string {
         .join("\n")
     )
     // Images
-    .replace(/<img\b[^>]*>/gi, tag => {
+    .replace(/<img\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi, tag => {
       const { document } = parseHTML(tag);
       const image = document.querySelector("img");
-      const src = image?.getAttribute("src");
+      let src = image?.getAttribute("src") || image?.getAttribute("srcset")?.match(/^(\S+?)(?:\s|,|$)/)?.[1];
       if (!src) return "";
+      try { src = new URL(src, baseURL).href; }
+      catch { /* retain malformed image sources */ }
       const alt = (image?.getAttribute("alt") || "").replace(/[\\[\]*_`]/g, "\\$&");
       const destination = src.replace(/[\\()\s<>]/g, character =>
         `%${character.charCodeAt(0).toString(16).toUpperCase()}`

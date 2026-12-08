@@ -558,6 +558,12 @@ export default class DumpPlugin extends Plugin {
       }
     }
 
+    if (source && isPodcastURL(source) && !content.includes("\n## Transcript\n")
+      && !content.includes("Extract and ingest:")) {
+      content += `\n\nExtract and ingest: ${source}`;
+      await this.app.vault.modify(current, content);
+    }
+
     // Determine where the raw file should go
     const rawPath = normalizePath(current.path.replace("/inbox/", "/raw/"));
 
