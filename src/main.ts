@@ -6,7 +6,7 @@ import { DumpAgentLoop } from "./agent/loop";
 import { INGEST_PROMPT, QUERY_PROMPT, LINT_PROMPT } from "./agent/prompts";
 import { buildDumpContext } from "./agent/context";
 import { isPodcastURL, resolveApplePodcastsURL, PodcastResolutionUnavailableError } from "./services/apple-podcasts";
-import { transcribeAudio } from "./services/transcriber";
+import { transcribeAudio, PermanentTranscriptionError } from "./services/transcriber";
 import { detectClis, runViaCli, buildIngestPrompt } from "./services/claude-cli";
 import { DumpModal } from "./ui/DumpModal";
 import { QueryModal } from "./ui/QueryModal";
@@ -208,7 +208,6 @@ export default class DumpPlugin extends Plugin {
       } else {
         await this.app.vault.create(inboxPath, fileContent);
       }
-      this.setStatus("Processing...");
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       console.error("Dump: Failed to create file:", msg);
@@ -217,6 +216,7 @@ export default class DumpPlugin extends Plugin {
     }
 
     this.pendingDumps.push(inboxPath);
+    if (this.processingLock) this.setStatus(`Queued (${this.pendingDumps.length} waiting)...`);
     await this.drainPendingDumps();
   }
 
@@ -546,11 +546,22 @@ export default class DumpPlugin extends Plugin {
           new Notice("Podcast audio could not be resolved. Continuing with agent processing.");
         }
         if (episode) {
-          const transcript = await transcribeAudio(episode.audioUrl, this.settings.openaiApiKey, this.settings.whisperModel);
-          content += `\n\n## Transcript\n\n${transcript}`;
-          await this.app.vault.modify(current, content);
+          try {
+            const transcript = await transcribeAudio(episode.audioUrl, this.settings.openaiApiKey, this.settings.whisperModel);
+            content += `\n\n## Transcript\n\n${transcript}`;
+            await this.app.vault.modify(current, content);
+          } catch (error) {
+            if (!(error instanceof PermanentTranscriptionError)) throw error;
+            new Notice("Audio transcription is unavailable. Continuing with agent processing.");
+          }
         }
       }
+    }
+
+    if (source && isPodcastURL(source) && !content.includes("\n## Transcript\n")
+      && !content.includes("Extract and ingest:")) {
+      content += `\n\nExtract and ingest: ${source}`;
+      await this.app.vault.modify(current, content);
     }
 
     // Determine where the raw file should go

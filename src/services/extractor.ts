@@ -31,6 +31,30 @@ export async function extractFromURL(url: string): Promise<ExtractedContent> {
     catch { /* retain malformed links */ }
   }
 
+  for (const image of document.querySelectorAll("img, figure, source")) {
+    for (const attribute of ["src", "data-src", "data-original"]) {
+      const value = image.getAttribute(attribute);
+      if (!value) continue;
+      if (attribute === "src" && isImagePlaceholder(value)
+        && ["data-src", "data-original", "data-srcset"].some(name => image.getAttribute(name))) {
+        image.removeAttribute("src");
+        continue;
+      }
+      try { image.setAttribute(attribute, new URL(value, baseURL).href); }
+      catch { /* retain malformed image sources */ }
+    }
+    for (const attribute of ["srcset", "data-srcset"]) {
+      const value = image.getAttribute(attribute);
+      if (!value) continue;
+      image.setAttribute(attribute, parseSrcset(value).map(candidate => {
+        let source = candidate.url;
+        try { source = new URL(source, baseURL).href; }
+        catch { /* retain malformed image sources */ }
+        return source + (candidate.descriptor ? ` ${candidate.descriptor}` : "");
+      }).join(", "));
+    }
+  }
+
   // Extract with Readability
   const reader = new Readability(document as unknown as Document);
   const article = reader.parse();
@@ -49,7 +73,7 @@ export async function extractFromURL(url: string): Promise<ExtractedContent> {
   }
 
   // Convert Readability HTML output to simple markdown-ish text
-  const markdownContent = htmlToMarkdown(article.content || article.textContent);
+  const markdownContent = htmlToMarkdown(article.content || article.textContent, baseURL);
 
   return {
     title: article.title || document.title || hostname,
@@ -61,12 +85,65 @@ export async function extractFromURL(url: string): Promise<ExtractedContent> {
   };
 }
 
+function isImagePlaceholder(source: string): boolean {
+  return /^(?:data:|about:blank|#)|(?:^|\/)(?:transparent|spacer|pixel|placeholder|loading)(?:[.-]|$)/i.test(source.trim());
+}
+
+/** Parse URL tokens before descriptors; commas inside a URL belong to that URL. */
+function parseSrcset(value: string): { url: string; descriptor: string }[] {
+  const candidates: { url: string; descriptor: string }[] = [];
+  let position = 0;
+  while (position < value.length) {
+    while (position < value.length && /[\s,]/.test(value[position])) position++;
+    const start = position;
+    while (position < value.length && !/\s/.test(value[position])) position++;
+    const token = value.slice(start, position);
+    if (!token) break;
+    const url = token.replace(/,+$/, "");
+    let descriptor = "";
+    if (!token.endsWith(",")) {
+      const descriptorStart = position;
+      while (position < value.length && value[position] !== ",") position++;
+      descriptor = value.slice(descriptorStart, position).trim();
+    }
+    if (url) candidates.push({ url, descriptor });
+  }
+  return candidates;
+}
+
 /**
  * Simple HTML to markdown conversion for article content.
  * Not perfect, but good enough for raw source storage.
  */
-function htmlToMarkdown(html: string): string {
-  return html
+function htmlToMarkdown(html: string, baseURL: string): string {
+  const { document } = parseHTML(html);
+  const images: string[] = [];
+  let prefix = "\uE000DUMPIMAGE";
+  while (document.toString().includes(prefix)) prefix += "_";
+  for (const image of document.querySelectorAll("img")) {
+    let src = image.getAttribute("src");
+    const lazySource = image.getAttribute("data-src") || image.getAttribute("data-original")
+      || parseSrcset(image.getAttribute("data-srcset") || "")[0]?.url;
+    const sourceSet = parseSrcset(image.getAttribute("srcset") || "")[0]?.url;
+    const placeholder = !src || isImagePlaceholder(src);
+    if (placeholder) src = lazySource || sourceSet || src;
+
+    if (!src) {
+      image.replaceWith(document.createTextNode(""));
+      continue;
+    }
+    try { src = new URL(src, baseURL).href; }
+    catch { /* retain malformed image sources */ }
+    const alt = (image.getAttribute("alt") || "").replace(/[\\[\]*_`]/g, "\\$&");
+    const destination = src.replace(/[\\()\s<>]/g, character =>
+      `%${character.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`
+    );
+    const token = `${prefix}${images.length}\uE001`;
+    images.push(`![${alt}](${destination})`);
+    image.replaceWith(document.createTextNode(token));
+  }
+
+  return document.toString()
     // Headers
     .replace(/<h1[^>]*>(.*?)<\/h1>/gi, "# $1\n\n")
     .replace(/<h2[^>]*>(.*?)<\/h2>/gi, "## $1\n\n")
@@ -105,7 +182,9 @@ function htmlToMarkdown(html: string): string {
     .replace(/&nbsp;/g, " ")
     // Clean up whitespace
     .replace(/\n{3,}/g, "\n\n")
-    .trim();
+    .trim()
+    // Restore image Markdown only after HTML cleanup, so alt text stays literal.
+    .replace(new RegExp(`${prefix}(\\d+)\uE001`, "g"), (_, index: string) => images[Number(index)]);
 }
 
 /**

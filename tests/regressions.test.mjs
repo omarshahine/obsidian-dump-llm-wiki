@@ -119,7 +119,7 @@ test("CLI preserves Unicode split across stdout chunks", async () => {
 test("podcast transcription runs before synthesis and failures retain the inbox capture", async () => {
  for (const fail of [false, true]) {
  const calls = []; let content = '---\nsource: "https://podcasts.apple.com/episode/id1?i=2"\nstatus: inbox\n---';
- const {default: Plugin} = await load("src/main.ts", {obsidian, "./services/apple-podcasts": {isPodcastURL: () => true, resolveApplePodcastsURL: async () => ({audioUrl: "https://example.com/audio.mp3"})}, "./services/transcriber": {transcribeAudio: async () => {calls.push("transcribe"); if(fail) throw Error("transcription failed"); return "Synthetic transcript";}}});
+ const {default: Plugin} = await load("src/main.ts", {obsidian, "./services/apple-podcasts": {isPodcastURL: () => true, resolveApplePodcastsURL: async () => ({audioUrl: "https://example.com/audio.mp3"})}, "./services/transcriber": {PermanentTranscriptionError: class extends Error {}, transcribeAudio: async () => {calls.push("transcribe"); if(fail) throw Error("transcription failed"); return "Synthetic transcript";}}});
  const p = new Plugin(); const file = {path: "Dump/inbox/capture.md"}; p.settings = {dumpFolder: "Dump", openaiApiKey: "synthetic", apiKey: "synthetic"}; p.ensureDumpFolder = async () => {}; p.ensureParentFolder = async () => {}; p.isCliReady = () => false;
  p.app = {vault: {getFileByPath: () => file, cachedRead: async () => content, modify: async (_, text) => {content = text;}, adapter: {exists: async () => false}, process: async () => {}, getMarkdownFiles: () => []}, fileManager: {renameFile: async () => calls.push("move")}};
  p.agent = {clear(){}, run: async () => calls.push("synthesize")};
@@ -151,7 +151,14 @@ esac
  echo "gh $*" >> "$TEST_LOG"
  if [[ "$1 $2" == "release list" && "$EXISTING_RELEASE" == yes ]]; then echo 1.0.0; fi
  if [[ "$1" == api ]]; then
-   if [[ "$EXISTING_RELEASE" == yes ]]; then echo main.js; echo manifest.json; else echo "Not Found (HTTP 404)" >&2; exit 1; fi
+   if [[ "$EXISTING_RELEASE" == yes ]]; then
+     for asset in main.js manifest.json; do
+       if [[ "$MISSING_ASSET" == "$asset" ]]; then continue; fi
+       digest=$(node -e 'const fs=require("fs"),crypto=require("crypto"); console.log(crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$asset")
+       if [[ "$MISMATCH_ASSET" == "$asset" ]]; then digest=invalid; fi
+       printf '%s\tsha256:%s\n' "$asset" "$digest"
+     done
+   else echo "Not Found (HTTP 404)" >&2; exit 1; fi
  fi
  if [[ "$1 $2" == "release view" ]]; then echo main.js; echo manifest.json; fi
  if [[ "$1 $2" == "release create" ]]; then
@@ -193,8 +200,8 @@ test("prewritten raw captures are excluded from duplicate detection", async () =
 });
 test("podcast share URLs and supported subdomains retain podcast handling", async () => {
  const {isPodcastURL} = await load("src/services/apple-podcasts.ts");
- for (const url of ["https://www.pocketcasts.com/episode/a", "https://www.overcast.fm/a", "https://pca.st/a", "https://spotify.link/a", "https://www.open.spotify.com/episode/a"]) assert.equal(isPodcastURL(url), true, url);
- for (const url of ["https://notpocketcasts.com/a", "https://pca.st.example.com/a"]) assert.equal(isPodcastURL(url), false, url);
+ for (const url of ["https://www.pocketcasts.com/episode/a", "https://www.overcast.fm/a", "https://pca.st/a", "https://www.open.spotify.com/episode/a"]) assert.equal(isPodcastURL(url), true, url);
+ for (const url of ["https://notpocketcasts.com/a", "https://pca.st.example.com/a", "https://spotify.link/a"]) assert.equal(isPodcastURL(url), false, url);
 });
 test("unsupported podcast hosts and missing transcription keys still reach the agent", async () => {
  for (const source of ["https://overcast.fm/a", "https://podcasts.apple.com/episode/id1?i=2"]) {
@@ -203,7 +210,7 @@ test("unsupported podcast hosts and missing transcription keys still reach the a
  const file = {path: "Dump/inbox/capture.md"};
  p.settings = {dumpFolder: "Dump", apiKey: "synthetic", openaiApiKey: ""};
  p.ensureDumpFolder = async () => {}; p.ensureParentFolder = async () => {}; p.isCliReady = () => false;
- p.app = {vault: {getFileByPath: () => file, cachedRead: async () => `---\nsource: "${source}"\nstatus: inbox\n---`, adapter: {exists: async () => false}, process: async () => {}, getMarkdownFiles: () => []}, fileManager: {renameFile: async () => {}}};
+ p.app = {vault: {getFileByPath: () => file, cachedRead: async () => `---\nsource: "${source}"\nstatus: inbox\n---`, modify: async () => {}, adapter: {exists: async () => false}, process: async () => {}, getMarkdownFiles: () => []}, fileManager: {renameFile: async () => {}}};
  p.agent = {clear(){}, run: async () => {synthesized = true;}};
  await p.processInboxFile(file); assert.equal(synthesized, true, source);
  }
@@ -225,7 +232,7 @@ test("permanent podcast resolution failures fall back, while transient failures 
  const {default: Plugin} = await load("src/main.ts", {obsidian: {...obsidian, requestUrl: async () => {if(scenario === "network") throw Error("network unavailable"); return {json: {results: []}};}}});
  const p = new Plugin(); p.settings = {dumpFolder: "Dump", openaiApiKey: "synthetic", apiKey: "synthetic"};
  p.ensureDumpFolder = async () => {}; p.ensureParentFolder = async () => {}; p.isCliReady = () => false;
- p.app = {vault: {getFileByPath: () => file, cachedRead: async () => `---\nsource: "${url}"\nstatus: inbox\n---`, adapter: {exists: async () => false}, process: async () => {}, getMarkdownFiles: () => []}, fileManager: {renameFile: async () => {moved = true;}}};
+ p.app = {vault: {getFileByPath: () => file, cachedRead: async () => `---\nsource: "${url}"\nstatus: inbox\n---`, modify: async () => {}, adapter: {exists: async () => false}, process: async () => {}, getMarkdownFiles: () => []}, fileManager: {renameFile: async () => {moved = true;}}};
  p.agent = {clear(){}, run: async () => {synthesized = true;}};
  if(scenario === "network") {await assert.rejects(p.processInboxFile(file), /network unavailable/); assert.equal(moved, false); assert.equal(synthesized, false);}
  else {await p.processInboxFile(file); assert.equal(synthesized, true, scenario); assert.equal(moved, true);}
@@ -235,4 +242,171 @@ test("release retry looks up an existing release directly by tag", () => {
  const f = releaseFixture(); const result = f.run(["1.0.0"], {EXISTING_RELEASE: "yes"});
  assert.equal(result.status, 0, result.stderr);
  const log = readFileSync(f.log, "utf8"); assert.match(log, /gh api .*releases\/tags\/1.0.0/); assert.doesNotMatch(log, /release list/);
+});
+
+test("ambiguous Spotify share captures keep the CLI extraction marker", async () => {
+ const p = await plugin(); let content;
+ p.settings = {dumpFolder: "Dump"}; p.processingLock = true;
+ p.ensureDumpFolder = async () => {}; p.ensureParentFolder = async () => {}; p.setStatus = () => {};
+ p.app.vault = {getFileByPath: () => null, create: async (_, text) => {content = text;}};
+ await p.runDump("https://spotify.link/synthetic");
+ assert.match(content, /type: url/); assert.match(content, /Extract and ingest:/);
+});
+test("queued captures display waiting status while another operation holds the lock", async () => {
+ const p = await plugin(); const statuses = [];
+ p.settings = {dumpFolder: "Dump"}; p.processingLock = true;
+ p.ensureDumpFolder = async () => {}; p.ensureParentFolder = async () => {}; p.setStatus = text => statuses.push(text);
+ p.app.vault = {getFileByPath: () => null, create: async () => {}};
+ await p.runDump("synthetic capture");
+ assert.deepEqual(statuses, ["Queued (1 waiting)..."]);
+});
+
+test("transcription classifies permanent errors separately from retryable failures", async () => {
+ for (const status of [400, 401, 403, 404, 413, 422, 408, 409, 429, 500, 503]) {
+ const {transcribeAudio, PermanentTranscriptionError} = await load("src/services/transcriber.ts", {obsidian: {requestUrl: async options => options.method === "GET" ? {arrayBuffer: new ArrayBuffer(2)} : {status, json: {error: {message: "Synthetic failure"}}}}});
+ await assert.rejects(transcribeAudio("https://example.com/audio.mp3", "synthetic"), error => {
+ assert.equal(error instanceof PermanentTranscriptionError, status < 500 && ![408, 409, 429].includes(status)); return true;
+ });
+ }
+});
+test("permanent transcription failures reach synthesis instead of repeating downloads", async () => {
+ for (const failureStatus of [401, 404, 410]) {
+ let downloads = 0, synthesized = 0, moved = false, savedContent = "";
+ const file = {path: "Dump/inbox/capture.md"};
+ const {default: Plugin} = await load("src/main.ts", {obsidian: {...obsidian, requestUrl: async options => {
+ if (options.url.includes("itunes.apple.com")) return {json: {results: [{trackId: 2, episodeUrl: "https://example.com/audio.mp3"}]}};
+ if (options.method === "GET") {downloads++; return {status: failureStatus === 401 ? 200 : failureStatus, arrayBuffer: new ArrayBuffer(2)};}
+ return {status: failureStatus, json: {error: {message: "Synthetic failure"}}};
+ }}});
+ const p = new Plugin(); p.settings = {dumpFolder: "Dump", openaiApiKey: "synthetic", apiKey: "synthetic"};
+ p.ensureDumpFolder = async () => {}; p.ensureParentFolder = async () => {}; p.isCliReady = () => false;
+ p.app = {vault: {getFileByPath: () => file, cachedRead: async () => '---\nsource: "https://podcasts.apple.com/id1?i=2"\nstatus: inbox\n---', modify: async (_, content) => {savedContent = content;}, adapter: {exists: async () => false}, process: async () => {}, getMarkdownFiles: () => []}, fileManager: {renameFile: async () => {moved = true;}}};
+ p.agent = {clear(){}, run: async () => {assert.match(savedContent, /Extract and ingest: https:\/\/podcasts.apple.com\/id1\?i=2/); synthesized++;}};
+ await p.processInboxFile(file); assert.equal(downloads, 1); assert.equal(moved, true); assert.equal(synthesized, 1);
+ }
+});
+test("relative article images honor source URLs and HTML base elements", async () => {
+ const body = "Synthetic article content for image extraction. ".repeat(30);
+ for (const base of ["", '<base href="https://example.org/docs/">']) {
+ const {extractFromURL} = await load("src/services/extractor.ts", {obsidian: {requestUrl: async () => ({text: `<html><head><title>Article</title>${base}</head><body><article><p>${body}</p><img src="../image.png" alt="Synthetic image"><p>${body}</p></article></body></html>`})}});
+ const article = await extractFromURL("https://example.com/news/item");
+ assert.ok(article.content.includes(base ? "![Synthetic image](https://example.org/image.png)" : "![Synthetic image](https://example.com/image.png)"), article.content);
+ }
+});
+test("an explicitly empty release notes argument generates notes", () => {
+ const f = releaseFixture(); const result = f.run(["1.0.0", ""]);
+ assert.equal(result.status, 0, result.stderr); assert.match(readFileSync(f.log, "utf8"), /--generate-notes/);
+});
+test("release retries reject mismatched existing assets without replacing them", () => {
+ const f = releaseFixture(); const result = f.run(["1.0.0"], {EXISTING_RELEASE: "yes", MISMATCH_ASSET: "main.js"});
+ assert.notEqual(result.status, 0); assert.match(result.stderr, /existing release asset main.js does not match/);
+ assert.doesNotMatch(readFileSync(f.log, "utf8"), /release upload|release create/);
+});
+
+test("audio download failures classify missing audio as permanent and other failures as retryable", async () => {
+ for (const status of [404, 410, 408, 429, 500, 503]) {
+ let requests = 0;
+ const {transcribeAudio, PermanentTranscriptionError} = await load("src/services/transcriber.ts", {obsidian: {requestUrl: async options => {
+ requests++; assert.equal(options.throw, false);
+ return {status, get arrayBuffer(){throw Error("must check status before reading audio");}};
+ }}});
+ await assert.rejects(transcribeAudio("https://example.com/missing.mp3", "synthetic"), error => {
+ assert.match(error.message, new RegExp(`HTTP ${status}`));
+ assert.equal(error instanceof PermanentTranscriptionError, [404, 410].includes(status)); return true;
+ });
+ assert.equal(requests, 1);
+ }
+});
+test("non-JSON transcription errors preserve HTTP status and retry classification", async () => {
+ for (const status of [401, 429, 503]) {
+ const {transcribeAudio, PermanentTranscriptionError} = await load("src/services/transcriber.ts", {obsidian: {requestUrl: async options => options.method === "GET"
+ ? {status: 200, arrayBuffer: new ArrayBuffer(2)}
+ : {status, get json(){throw new SyntaxError("Synthetic non-JSON body");}}}});
+ await assert.rejects(transcribeAudio("https://example.com/audio.mp3", "synthetic"), error => {
+ assert.match(error.message, new RegExp(`HTTP ${status}`));
+ assert.equal(error instanceof PermanentTranscriptionError, status === 401); return true;
+ });
+ }
+});
+test("release checks later existing assets before uploading an earlier missing asset", () => {
+ const f = releaseFixture(); const result = f.run(["1.0.0"], {EXISTING_RELEASE: "yes", MISSING_ASSET: "main.js", MISMATCH_ASSET: "manifest.json"});
+ assert.notEqual(result.status, 0); assert.match(result.stderr, /existing release asset manifest.json does not match/);
+ assert.doesNotMatch(readFileSync(f.log, "utf8"), /release upload|release create/);
+});
+test("article image Markdown escapes alt delimiters and URL parentheses", async () => {
+ const body = "Synthetic article content for escaped image extraction. ".repeat(30);
+ const {extractFromURL} = await load("src/services/extractor.ts", {obsidian: {requestUrl: async () => ({text: `<html><head><title>Article</title></head><body><article><p>${body}</p><img src="../image(1).png" alt="Synthetic [image] and &#92; path"><p>${body}</p></article></body></html>`})}});
+ const article = await extractFromURL("https://example.com/news/item");
+ assert.ok(article.content.includes(String.raw`![Synthetic \[image\] and \\ path](https://example.com/image%281%29.png)`), article.content);
+});
+
+test("lazy-loaded image URLs and source sets honor the document base", async () => {
+ const body = "Synthetic article with lazy-loaded images. ".repeat(30);
+ for (const attributes of ['class="lazy" data-src="../photo.jpg"', 'class="lazy" data-srcset="../photo.jpg 1x, ../large.jpg 2x"', 'srcset="../photo.jpg 1x, ../large.jpg 2x"']) {
+ for (const base of ["", '<base href="https://example.org/docs/">']) {
+ const {extractFromURL} = await load("src/services/extractor.ts", {obsidian: {requestUrl: async () => ({text: `<html><head><title>Article</title>${base}</head><body><article><p>${body}</p><img ${attributes} alt="Synthetic"><p>${body}</p></article></body></html>`})}});
+ const article = await extractFromURL("https://example.com/news/item");
+ assert.ok(article.content.includes(base ? "![Synthetic](https://example.org/photo.jpg)" : "![Synthetic](https://example.com/photo.jpg)"), article.content);
+ }
+ }
+});
+test("quoted greater-than signs in image alt text do not leak HTML attributes", async () => {
+ const body = "Synthetic article with an image comparison. ".repeat(30);
+ for (const quote of ['"', "'"]) {
+ const {extractFromURL} = await load("src/services/extractor.ts", {obsidian: {requestUrl: async () => ({text: `<html><head><title>Article</title></head><body><article><p>${body}</p><img alt=${quote}2 > 1${quote} src="../photo.jpg" title="Synthetic"><p>${body}</p></article></body></html>`})}});
+ const article = await extractFromURL("https://example.com/news/item");
+ assert.ok(article.content.includes("![2 > 1](https://example.com/photo.jpg)"), article.content);
+ assert.doesNotMatch(article.content, /src=|title=|alt=/);
+ }
+});
+
+test("DOM image conversion preserves less-than alt text and following content", async () => {
+ const body = "Synthetic article around a comparison image. ".repeat(30);
+ const {extractFromURL} = await load("src/services/extractor.ts", {obsidian: {requestUrl: async () => ({text: `<html><head><title>Article</title></head><body><article><p>${body}</p><img src="../photo.jpg" alt="x &lt; y"><p>Following content must survive.</p><p>${body}</p></article></body></html>`})}});
+ const article = await extractFromURL("https://example.com/news/item");
+ assert.ok(article.content.includes("![x < y](https://example.com/photo.jpg)"), article.content);
+ assert.match(article.content, /Following content must survive\./);
+});
+test("srcset candidates retain commas inside URLs and select the first full URL", async () => {
+ const body = "Synthetic article with responsive images. ".repeat(30);
+ for (const attribute of ["srcset", "data-srcset"]) {
+ for (const candidates of ["../images/w_400,q_auto/photo.jpg 1x, ../images/w_800,q_auto/photo.jpg 2x", "../images/w_400,q_auto/photo.jpg, ../large.jpg 2x"]) {
+ const {extractFromURL} = await load("src/services/extractor.ts", {obsidian: {requestUrl: async () => ({text: `<html><head><title>Article</title></head><body><article><p>${body}</p><img class="lazy" ${attribute}="${candidates}" alt="Responsive"><p>${body}</p></article></body></html>`})}});
+ const article = await extractFromURL("https://example.com/news/item");
+ assert.ok(article.content.includes("![Responsive](https://example.com/images/w_400,q_auto/photo.jpg)"), article.content);
+ }
+ }
+});
+
+
+test("unpromoted lazy image attributes replace empty and placeholder sources", async () => {
+ const body = "Synthetic article with modern lazy image formats. ".repeat(30);
+ for (const source of ['data-src="../photo.avif"', 'data-src="../cdn/image"', 'data-srcset="../cdn/image 1x, ../cdn/large 2x"']) {
+ for (const placeholder of ["", 'src="data:image/gif;base64,AAAA"', 'src="../placeholder.gif"', 'src="#"']) {
+ const {extractFromURL} = await load("src/services/extractor.ts", {obsidian: {requestUrl: async () => ({text: `<html><head><title>Article</title></head><body><article><p>${body}</p><img ${placeholder} ${source} alt="Lazy"><p>${body}</p></article></body></html>`})}});
+ const article = await extractFromURL("https://example.com/news/item");
+ const expected = source.includes("photo.avif") ? "https://example.com/photo.avif" : "https://example.com/cdn/image";
+ assert.ok(article.content.includes(`![Lazy](${expected})`), article.content);
+ }
+ }
+});
+
+test("an interrupted inbox move resumes synthesis when the raw file already exists", async () => {
+ const p = await plugin(); const inbox = {path: "Dump/inbox/capture.md"}, raw = {path: "Dump/raw/capture.md"};
+ let rawContent = '---\nsource: "https://example.com/article"\nstatus: raw\n---\nSynthetic article';
+ let inboxExists = true, syntheses = 0;
+ p.settings = {dumpFolder: "Dump", apiKey: "synthetic"};
+ p.ensureDumpFolder = async () => {}; p.isCliReady = () => false;
+ p.app = {vault: {
+ getFileByPath: path => path === raw.path ? raw : inboxExists ? inbox : null,
+ cachedRead: async () => rawContent.replace("status: raw", "status: inbox"),
+ adapter: {exists: async path => path === raw.path},
+ modify: async (file, content) => {assert.equal(file, raw); rawContent = content;},
+ trash: async file => {assert.equal(file, inbox); inboxExists = false;},
+ getMarkdownFiles: () => [raw]
+ }};
+ p.agent = {clear(){}, run: async message => {assert.match(message, /Dump\/raw\/capture.md/); syntheses++;}};
+ await p.processInboxFile(inbox);
+ assert.equal(syntheses, 1); assert.equal(inboxExists, false);
+ assert.match(rawContent, /status: raw/); assert.match(rawContent, /Synthetic article/);
 });

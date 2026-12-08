@@ -64,7 +64,7 @@ export function isPodcastURL(url: string): boolean {
     const parsed = new URL(url);
     if (!["https:", "http:"].includes(parsed.protocol)) return false;
     const matchesHost = (host: string) => parsed.hostname === host || parsed.hostname.endsWith(`.${host}`);
-    return ["podcasts.apple.com", "overcast.fm", "pocketcasts.com", "pca.st", "spotify.link"].some(matchesHost)
+    return ["podcasts.apple.com", "overcast.fm", "pocketcasts.com", "pca.st"].some(matchesHost)
       || (matchesHost("open.spotify.com") && /^\/episode\/[^/]+/.test(parsed.pathname));
   } catch {
     return false;
