@@ -35,6 +35,11 @@ export async function extractFromURL(url: string): Promise<ExtractedContent> {
     for (const attribute of ["src", "data-src", "data-original"]) {
       const value = image.getAttribute(attribute);
       if (!value) continue;
+      if (attribute === "src" && isImagePlaceholder(value)
+        && ["data-src", "data-original", "data-srcset"].some(name => image.getAttribute(name))) {
+        image.removeAttribute("src");
+        continue;
+      }
       try { image.setAttribute(attribute, new URL(value, baseURL).href); }
       catch { /* retain malformed image sources */ }
     }
@@ -80,6 +85,10 @@ export async function extractFromURL(url: string): Promise<ExtractedContent> {
   };
 }
 
+function isImagePlaceholder(source: string): boolean {
+  return /^(?:data:|about:blank|#)|(?:^|\/)(?:transparent|spacer|pixel|placeholder|loading)(?:[.-]|$)/i.test(source.trim());
+}
+
 /** Parse URL tokens before descriptors; commas inside a URL belong to that URL. */
 function parseSrcset(value: string): { url: string; descriptor: string }[] {
   const candidates: { url: string; descriptor: string }[] = [];
@@ -116,7 +125,7 @@ function htmlToMarkdown(html: string, baseURL: string): string {
     const lazySource = image.getAttribute("data-src") || image.getAttribute("data-original")
       || parseSrcset(image.getAttribute("data-srcset") || "")[0]?.url;
     const sourceSet = parseSrcset(image.getAttribute("srcset") || "")[0]?.url;
-    const placeholder = !src || /^(?:data:|about:blank|#)|(?:^|\/)(?:transparent|spacer|pixel|placeholder|loading)(?:[.-]|$)/i.test(src);
+    const placeholder = !src || isImagePlaceholder(src);
     if (placeholder) src = lazySource || sourceSet || src;
 
     if (!src) {

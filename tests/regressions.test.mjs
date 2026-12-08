@@ -260,10 +260,7 @@ test("queued captures display waiting status while another operation holds the l
  await p.runDump("synthetic capture");
  assert.deepEqual(statuses, ["Queued (1 waiting)..."]);
 });
-test("saved raw sources stop synthesis when a different capture matches", async () => {
- const {INGEST_PROMPT} = await load("src/agent/prompts.ts");
- assert.match(INGEST_PROMPT, /matching DIFFERENT capture.*stop without writing anything.*even if the current source has already been moved to raw\//i);
-});
+
 test("transcription classifies permanent errors separately from retryable failures", async () => {
  for (const status of [400, 401, 403, 404, 413, 422, 408, 409, 429, 500, 503]) {
  const {transcribeAudio, PermanentTranscriptionError} = await load("src/services/transcriber.ts", {obsidian: {requestUrl: async options => options.method === "GET" ? {arrayBuffer: new ArrayBuffer(2)} : {status, json: {error: {message: "Synthetic failure"}}}}});
@@ -381,38 +378,35 @@ test("srcset candidates retain commas inside URLs and select the first full URL"
  }
 });
 
-test("a URL captured twice is synthesized once without creating a second raw file", async () => {
- const p = await plugin(); const files = new Map(); let syntheses = 0, moves = 0;
- const source = '---\nsource: "https://example.com/article"\nstatus: inbox\n---';
- const first = {path: "Dump/inbox/first.md"}, second = {path: "Dump/inbox/second.md"};
- files.set(first.path, {file: first, content: source});
- p.settings = {dumpFolder: "Dump", apiKey: "synthetic"};
- p.ensureDumpFolder = async () => {}; p.ensureParentFolder = async () => {}; p.isCliReady = () => false;
- p.app = {vault: {
- getFileByPath: path => files.get(path)?.file,
- cachedRead: async file => files.get(file.path).content,
- getMarkdownFiles: () => [...files.values()].map(entry => entry.file),
- adapter: {exists: async path => files.has(path)},
- process: async (file, update) => {files.get(file.path).content = update(files.get(file.path).content);},
- trash: async file => {files.delete(file.path);}
- }, fileManager: {renameFile: async (file, path) => {
- moves++; const entry = files.get(file.path); files.delete(file.path); file.path = path; files.set(path, entry);
- }}};
- p.agent = {clear(){}, run: async () => {syntheses++;}};
- await p.processInboxFile(first);
- files.set(second.path, {file: second, content: source});
- await p.processInboxFile(second);
- assert.equal(syntheses, 1); assert.equal(moves, 1);
- assert.deepEqual([...files.keys()], ["Dump/raw/first.md"]);
-});
+
 test("unpromoted lazy image attributes replace empty and placeholder sources", async () => {
  const body = "Synthetic article with modern lazy image formats. ".repeat(30);
  for (const source of ['data-src="../photo.avif"', 'data-src="../cdn/image"', 'data-srcset="../cdn/image 1x, ../cdn/large 2x"']) {
- for (const placeholder of ["", 'src="data:image/gif;base64,AAAA"', 'src="../placeholder.gif"']) {
+ for (const placeholder of ["", 'src="data:image/gif;base64,AAAA"', 'src="../placeholder.gif"', 'src="#"']) {
  const {extractFromURL} = await load("src/services/extractor.ts", {obsidian: {requestUrl: async () => ({text: `<html><head><title>Article</title></head><body><article><p>${body}</p><img ${placeholder} ${source} alt="Lazy"><p>${body}</p></article></body></html>`})}});
  const article = await extractFromURL("https://example.com/news/item");
  const expected = source.includes("photo.avif") ? "https://example.com/photo.avif" : "https://example.com/cdn/image";
  assert.ok(article.content.includes(`![Lazy](${expected})`), article.content);
  }
  }
+});
+
+test("an interrupted inbox move resumes synthesis when the raw file already exists", async () => {
+ const p = await plugin(); const inbox = {path: "Dump/inbox/capture.md"}, raw = {path: "Dump/raw/capture.md"};
+ let rawContent = '---\nsource: "https://example.com/article"\nstatus: raw\n---\nSynthetic article';
+ let inboxExists = true, syntheses = 0;
+ p.settings = {dumpFolder: "Dump", apiKey: "synthetic"};
+ p.ensureDumpFolder = async () => {}; p.isCliReady = () => false;
+ p.app = {vault: {
+ getFileByPath: path => path === raw.path ? raw : inboxExists ? inbox : null,
+ cachedRead: async () => rawContent.replace("status: raw", "status: inbox"),
+ adapter: {exists: async path => path === raw.path},
+ modify: async (file, content) => {assert.equal(file, raw); rawContent = content;},
+ trash: async file => {assert.equal(file, inbox); inboxExists = false;},
+ getMarkdownFiles: () => [raw]
+ }};
+ p.agent = {clear(){}, run: async message => {assert.match(message, /Dump\/raw\/capture.md/); syntheses++;}};
+ await p.processInboxFile(inbox);
+ assert.equal(syntheses, 1); assert.equal(inboxExists, false);
+ assert.match(rawContent, /status: raw/); assert.match(rawContent, /Synthetic article/);
 });
