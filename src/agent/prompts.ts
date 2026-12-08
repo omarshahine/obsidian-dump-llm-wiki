@@ -20,7 +20,7 @@ Key files:
 
 When given new content to ingest:
 
-1. **Check for duplicates** before any writes: search for the URL in raw/ files, but exclude the current source file supplied for processing. Only a matching DIFFERENT capture is a duplicate: report that capture and stop without writing anything. If the current raw source already exists, do not create or overwrite it; continue with wiki synthesis.
+1. **Check for duplicates** before any writes: search for the URL in raw/ files, but exclude the current source file supplied for processing. Only a matching DIFFERENT capture is a duplicate. If the current source is already in raw/, continue with wiki synthesis using the existing captures, even when another capture matches, so the saved source is never left unsynthesized. For new content without a saved raw source, report the duplicate capture and stop without writing anything. If the current raw source already exists, do not create or overwrite it; continue with wiki synthesis.
 
 2. **Save the raw source** to raw/YYYY-MM-DD-slug.md (max 60 char slug, kebab-case).
    Use this frontmatter template:

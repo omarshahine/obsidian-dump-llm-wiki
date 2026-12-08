@@ -31,6 +31,11 @@ export async function extractFromURL(url: string): Promise<ExtractedContent> {
     catch { /* retain malformed links */ }
   }
 
+  for (const image of document.querySelectorAll("img[src]")) {
+    try { image.setAttribute("src", new URL(image.getAttribute("src")!, baseURL).href); }
+    catch { /* retain malformed image sources */ }
+  }
+
   // Extract with Readability
   const reader = new Readability(document as unknown as Document);
   const article = reader.parse();
@@ -94,6 +99,12 @@ function htmlToMarkdown(html: string): string {
         .map((l: string) => `> ${l}`)
         .join("\n")
     )
+    // Images
+    .replace(/<img\b[^>]*>/gi, tag => {
+      const { document } = parseHTML(tag);
+      const image = document.querySelector("img");
+      return image?.getAttribute("src") ? `![${image.getAttribute("alt") || ""}](${image.getAttribute("src")})` : "";
+    })
     // Strip remaining tags
     .replace(/<[^>]+>/g, "")
     // Clean up entities

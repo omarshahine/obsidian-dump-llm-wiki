@@ -18,7 +18,7 @@ set -euo pipefail
 VERSION="${1:-}"
 NOTES_FILE="${2:-}"
 # Resolve and validate before changing directories or touching release state.
-if [[ $# -ge 2 ]]; then
+if [[ -n "$NOTES_FILE" ]]; then
   if [[ ! -f "$NOTES_FILE" || ! -r "$NOTES_FILE" ]]; then
     echo "error: notes must be a readable file" >&2
     exit 1
@@ -114,16 +114,23 @@ git push origin "$VERSION"
 
 echo "==> Creating GitHub release"
 # Query by tag so older releases are found; only a 404 permits creation.
-if ASSETS="$(gh api "repos/{owner}/{repo}/releases/tags/$VERSION" --jq '.assets[].name' 2>&1)"; then
+if ASSETS="$(gh api "repos/{owner}/{repo}/releases/tags/$VERSION" --jq '.assets[] | [.name, .digest] | @tsv' 2>&1)"; then
   for asset in main.js manifest.json styles.css; do
-    if ! echo "$ASSETS" | grep -Fxq "$asset"; then
+    if echo "$ASSETS" | cut -f1 | grep -Fxq "$asset"; then
+      EXPECTED="sha256:$(node -e 'const fs = require("fs"), crypto = require("crypto"); console.log(crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$asset")"
+      ACTUAL="$(echo "$ASSETS" | awk -F '\t' -v name="$asset" '$1 == name {print $2}')"
+      if [[ "$ACTUAL" != "$EXPECTED" ]]; then
+        echo "error: existing release asset $asset does not match the local build or has no digest" >&2
+        exit 1
+      fi
+    else
       gh release upload "$VERSION" "$asset"
     fi
   done
 elif [[ "$ASSETS" != *"(HTTP 404)"* ]]; then
   echo "error: unable to inspect existing release: $ASSETS" >&2
   exit 1
-elif [[ $# -ge 2 ]]; then
+elif [[ -n "$NOTES_FILE" ]]; then
   gh release create "$VERSION" main.js manifest.json styles.css \
     --verify-tag --title "$VERSION" --notes-file "$NOTES_FILE"
 else

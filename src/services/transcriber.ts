@@ -1,5 +1,7 @@
 import { requestUrl } from "obsidian";
 
+export class PermanentTranscriptionError extends Error {}
+
 const MAX_CHUNK_SIZE = 24_000_000; // 24MB (Whisper limit is 25MB)
 
 /**
@@ -98,7 +100,9 @@ async function transcribeChunk(
 
   if (response.status !== 200) {
     const error = response.json?.error?.message || `HTTP ${response.status}`;
-    throw new Error(`Whisper API error: ${error}`);
+    const ErrorType = response.status >= 400 && response.status < 500
+      && ![408, 409, 429].includes(response.status) ? PermanentTranscriptionError : Error;
+    throw new ErrorType(`Whisper API error: ${error}`);
   }
 
   return response.text;
