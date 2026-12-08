@@ -41,11 +41,12 @@ export async function extractFromURL(url: string): Promise<ExtractedContent> {
     for (const attribute of ["srcset", "data-srcset"]) {
       const value = image.getAttribute(attribute);
       if (!value) continue;
-      image.setAttribute(attribute, value.replace(/(\S+)(\s+[\d.]+[xw])?(\s*(?:,|$))/g,
-        (match, source: string, descriptor = "", separator = "") => {
-          try { return new URL(source, baseURL).href + descriptor + separator; }
-          catch { return match; }
-        }));
+      image.setAttribute(attribute, parseSrcset(value).map(candidate => {
+        let source = candidate.url;
+        try { source = new URL(source, baseURL).href; }
+        catch { /* retain malformed image sources */ }
+        return source + (candidate.descriptor ? ` ${candidate.descriptor}` : "");
+      }).join(", "));
     }
   }
 
@@ -79,12 +80,55 @@ export async function extractFromURL(url: string): Promise<ExtractedContent> {
   };
 }
 
+/** Parse URL tokens before descriptors; commas inside a URL belong to that URL. */
+function parseSrcset(value: string): { url: string; descriptor: string }[] {
+  const candidates: { url: string; descriptor: string }[] = [];
+  let position = 0;
+  while (position < value.length) {
+    while (position < value.length && /[\s,]/.test(value[position])) position++;
+    const start = position;
+    while (position < value.length && !/\s/.test(value[position])) position++;
+    const token = value.slice(start, position);
+    if (!token) break;
+    const url = token.replace(/,+$/, "");
+    let descriptor = "";
+    if (!token.endsWith(",")) {
+      const descriptorStart = position;
+      while (position < value.length && value[position] !== ",") position++;
+      descriptor = value.slice(descriptorStart, position).trim();
+    }
+    if (url) candidates.push({ url, descriptor });
+  }
+  return candidates;
+}
+
 /**
  * Simple HTML to markdown conversion for article content.
  * Not perfect, but good enough for raw source storage.
  */
 function htmlToMarkdown(html: string, baseURL: string): string {
-  return html
+  const { document } = parseHTML(html);
+  const images: string[] = [];
+  let prefix = "\uE000DUMPIMAGE";
+  while (document.toString().includes(prefix)) prefix += "_";
+  for (const image of document.querySelectorAll("img")) {
+    let src = image.getAttribute("src") || parseSrcset(image.getAttribute("srcset") || "")[0]?.url;
+    if (!src) {
+      image.replaceWith(document.createTextNode(""));
+      continue;
+    }
+    try { src = new URL(src, baseURL).href; }
+    catch { /* retain malformed image sources */ }
+    const alt = (image.getAttribute("alt") || "").replace(/[\\[\]*_`]/g, "\\$&");
+    const destination = src.replace(/[\\()\s<>]/g, character =>
+      `%${character.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`
+    );
+    const token = `${prefix}${images.length}\uE001`;
+    images.push(`![${alt}](${destination})`);
+    image.replaceWith(document.createTextNode(token));
+  }
+
+  return document.toString()
     // Headers
     .replace(/<h1[^>]*>(.*?)<\/h1>/gi, "# $1\n\n")
     .replace(/<h2[^>]*>(.*?)<\/h2>/gi, "## $1\n\n")
@@ -112,20 +156,6 @@ function htmlToMarkdown(html: string, baseURL: string): string {
         .map((l: string) => `> ${l}`)
         .join("\n")
     )
-    // Images
-    .replace(/<img\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi, tag => {
-      const { document } = parseHTML(tag);
-      const image = document.querySelector("img");
-      let src = image?.getAttribute("src") || image?.getAttribute("srcset")?.match(/^(\S+?)(?:\s|,|$)/)?.[1];
-      if (!src) return "";
-      try { src = new URL(src, baseURL).href; }
-      catch { /* retain malformed image sources */ }
-      const alt = (image?.getAttribute("alt") || "").replace(/[\\[\]*_`]/g, "\\$&");
-      const destination = src.replace(/[\\()\s<>]/g, character =>
-        `%${character.charCodeAt(0).toString(16).toUpperCase()}`
-      );
-      return `![${alt}](${destination})`;
-    })
     // Strip remaining tags
     .replace(/<[^>]+>/g, "")
     // Clean up entities
@@ -137,7 +167,9 @@ function htmlToMarkdown(html: string, baseURL: string): string {
     .replace(/&nbsp;/g, " ")
     // Clean up whitespace
     .replace(/\n{3,}/g, "\n\n")
-    .trim();
+    .trim()
+    // Restore image Markdown only after HTML cleanup, so alt text stays literal.
+    .replace(new RegExp(`${prefix}(\\d+)\uE001`, "g"), (_, index: string) => images[Number(index)]);
 }
 
 /**

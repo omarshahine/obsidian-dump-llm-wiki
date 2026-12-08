@@ -362,3 +362,21 @@ test("quoted greater-than signs in image alt text do not leak HTML attributes", 
  assert.doesNotMatch(article.content, /src=|title=|alt=/);
  }
 });
+
+test("DOM image conversion preserves less-than alt text and following content", async () => {
+ const body = "Synthetic article around a comparison image. ".repeat(30);
+ const {extractFromURL} = await load("src/services/extractor.ts", {obsidian: {requestUrl: async () => ({text: `<html><head><title>Article</title></head><body><article><p>${body}</p><img src="../photo.jpg" alt="x &lt; y"><p>Following content must survive.</p><p>${body}</p></article></body></html>`})}});
+ const article = await extractFromURL("https://example.com/news/item");
+ assert.ok(article.content.includes("![x < y](https://example.com/photo.jpg)"), article.content);
+ assert.match(article.content, /Following content must survive\./);
+});
+test("srcset candidates retain commas inside URLs and select the first full URL", async () => {
+ const body = "Synthetic article with responsive images. ".repeat(30);
+ for (const attribute of ["srcset", "data-srcset"]) {
+ for (const candidates of ["../images/w_400,q_auto/photo.jpg 1x, ../images/w_800,q_auto/photo.jpg 2x", "../images/w_400,q_auto/photo.jpg, ../large.jpg 2x"]) {
+ const {extractFromURL} = await load("src/services/extractor.ts", {obsidian: {requestUrl: async () => ({text: `<html><head><title>Article</title></head><body><article><p>${body}</p><img class="lazy" ${attribute}="${candidates}" alt="Responsive"><p>${body}</p></article></body></html>`})}});
+ const article = await extractFromURL("https://example.com/news/item");
+ assert.ok(article.content.includes("![Responsive](https://example.com/images/w_400,q_auto/photo.jpg)"), article.content);
+ }
+ }
+});
