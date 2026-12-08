@@ -530,6 +530,18 @@ export default class DumpPlugin extends Plugin {
     console.log(`Dump: Processing ${current.basename}`);
 
     const source = content.match(/^source: "(.*)"$/m)?.[1];
+    if (source) {
+      const rawFolder = normalizePath(`${this.settings.dumpFolder}/raw`) + "/";
+      for (const previous of this.app.vault.getMarkdownFiles()) {
+        if (previous.path === current.path || !previous.path.startsWith(rawFolder)) continue;
+        const previousContent = await this.app.vault.cachedRead(previous);
+        if (previousContent.match(/^source: "(.*)"$/m)?.[1] !== source) continue;
+        // Reject the duplicate before moving it into immutable raw storage.
+        await this.app.vault.trash(current, true);
+        new Notice("This URL has already been captured. Skipping duplicate synthesis.");
+        return;
+      }
+    }
     if (source && isPodcastURL(source) && !content.includes("\n## Transcript\n")) {
       const host = new URL(source).hostname;
       const supportsTranscription = host === "podcasts.apple.com" || host.endsWith(".podcasts.apple.com");

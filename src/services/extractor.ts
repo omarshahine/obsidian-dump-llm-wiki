@@ -112,7 +112,13 @@ function htmlToMarkdown(html: string, baseURL: string): string {
   let prefix = "\uE000DUMPIMAGE";
   while (document.toString().includes(prefix)) prefix += "_";
   for (const image of document.querySelectorAll("img")) {
-    let src = image.getAttribute("src") || parseSrcset(image.getAttribute("srcset") || "")[0]?.url;
+    let src = image.getAttribute("src");
+    const lazySource = image.getAttribute("data-src") || image.getAttribute("data-original")
+      || parseSrcset(image.getAttribute("data-srcset") || "")[0]?.url;
+    const sourceSet = parseSrcset(image.getAttribute("srcset") || "")[0]?.url;
+    const placeholder = !src || /^(?:data:|about:blank|#)|(?:^|\/)(?:transparent|spacer|pixel|placeholder|loading)(?:[.-]|$)/i.test(src);
+    if (placeholder) src = lazySource || sourceSet || src;
+
     if (!src) {
       image.replaceWith(document.createTextNode(""));
       continue;
