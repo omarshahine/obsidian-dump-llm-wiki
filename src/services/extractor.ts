@@ -103,7 +103,13 @@ function htmlToMarkdown(html: string): string {
     .replace(/<img\b[^>]*>/gi, tag => {
       const { document } = parseHTML(tag);
       const image = document.querySelector("img");
-      return image?.getAttribute("src") ? `![${image.getAttribute("alt") || ""}](${image.getAttribute("src")})` : "";
+      const src = image?.getAttribute("src");
+      if (!src) return "";
+      const alt = (image?.getAttribute("alt") || "").replace(/[\\[\]*_`]/g, "\\$&");
+      const destination = src.replace(/[\\()\s<>]/g, character =>
+        `%${character.charCodeAt(0).toString(16).toUpperCase()}`
+      );
+      return `![${alt}](${destination})`;
     })
     // Strip remaining tags
     .replace(/<[^>]+>/g, "")

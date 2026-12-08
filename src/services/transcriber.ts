@@ -18,7 +18,13 @@ export async function transcribeAudio(
     url: audioUrl,
     method: "GET",
     contentType: "audio/mpeg",
+    throw: false,
   });
+
+  if (audioResponse.status >= 400) {
+    const ErrorType = [404, 410].includes(audioResponse.status) ? PermanentTranscriptionError : Error;
+    throw new ErrorType(`Audio download error: HTTP ${audioResponse.status}`);
+  }
 
   const audioData = audioResponse.arrayBuffer;
 
@@ -99,7 +105,9 @@ async function transcribeChunk(
   });
 
   if (response.status !== 200) {
-    const error = response.json?.error?.message || `HTTP ${response.status}`;
+    let error = `HTTP ${response.status}`;
+    try { error = response.json?.error?.message || error; }
+    catch { /* HTML and empty error responses still use their HTTP status. */ }
     const ErrorType = response.status >= 400 && response.status < 500
       && ![408, 409, 429].includes(response.status) ? PermanentTranscriptionError : Error;
     throw new ErrorType(`Whisper API error: ${error}`);

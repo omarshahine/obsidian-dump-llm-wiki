@@ -153,6 +153,7 @@ esac
  if [[ "$1" == api ]]; then
    if [[ "$EXISTING_RELEASE" == yes ]]; then
      for asset in main.js manifest.json; do
+       if [[ "$MISSING_ASSET" == "$asset" ]]; then continue; fi
        digest=$(node -e 'const fs=require("fs"),crypto=require("crypto"); console.log(crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$asset")
        if [[ "$MISMATCH_ASSET" == "$asset" ]]; then digest=invalid; fi
        printf '%s\tsha256:%s\n' "$asset" "$digest"
@@ -272,18 +273,20 @@ test("transcription classifies permanent errors separately from retryable failur
  }
 });
 test("permanent transcription failures reach synthesis instead of repeating downloads", async () => {
+ for (const failureStatus of [401, 404, 410]) {
  let downloads = 0, synthesized = 0, moved = false;
  const file = {path: "Dump/inbox/capture.md"};
  const {default: Plugin} = await load("src/main.ts", {obsidian: {...obsidian, requestUrl: async options => {
  if (options.url.includes("itunes.apple.com")) return {json: {results: [{trackId: 2, episodeUrl: "https://example.com/audio.mp3"}]}};
- if (options.method === "GET") {downloads++; return {arrayBuffer: new ArrayBuffer(2)};}
- return {status: 401, json: {error: {message: "Synthetic failure"}}};
+ if (options.method === "GET") {downloads++; return {status: failureStatus === 401 ? 200 : failureStatus, arrayBuffer: new ArrayBuffer(2)};}
+ return {status: failureStatus, json: {error: {message: "Synthetic failure"}}};
  }}});
  const p = new Plugin(); p.settings = {dumpFolder: "Dump", openaiApiKey: "synthetic", apiKey: "synthetic"};
  p.ensureDumpFolder = async () => {}; p.ensureParentFolder = async () => {}; p.isCliReady = () => false;
  p.app = {vault: {getFileByPath: () => file, cachedRead: async () => '---\nsource: "https://podcasts.apple.com/id1?i=2"\nstatus: inbox\n---', adapter: {exists: async () => false}, process: async () => {}, getMarkdownFiles: () => []}, fileManager: {renameFile: async () => {moved = true;}}};
  p.agent = {clear(){}, run: async () => {synthesized++;}};
  await p.processInboxFile(file); assert.equal(downloads, 1); assert.equal(moved, true); assert.equal(synthesized, 1);
+ }
 });
 test("relative article images honor source URLs and HTML base elements", async () => {
  const body = "Synthetic article content for image extraction. ".repeat(30);
@@ -301,4 +304,41 @@ test("release retries reject mismatched existing assets without replacing them",
  const f = releaseFixture(); const result = f.run(["1.0.0"], {EXISTING_RELEASE: "yes", MISMATCH_ASSET: "main.js"});
  assert.notEqual(result.status, 0); assert.match(result.stderr, /existing release asset main.js does not match/);
  assert.doesNotMatch(readFileSync(f.log, "utf8"), /release upload|release create/);
+});
+
+test("audio download failures classify missing audio as permanent and other failures as retryable", async () => {
+ for (const status of [404, 410, 408, 429, 500, 503]) {
+ let requests = 0;
+ const {transcribeAudio, PermanentTranscriptionError} = await load("src/services/transcriber.ts", {obsidian: {requestUrl: async options => {
+ requests++; assert.equal(options.throw, false);
+ return {status, get arrayBuffer(){throw Error("must check status before reading audio");}};
+ }}});
+ await assert.rejects(transcribeAudio("https://example.com/missing.mp3", "synthetic"), error => {
+ assert.match(error.message, new RegExp(`HTTP ${status}`));
+ assert.equal(error instanceof PermanentTranscriptionError, [404, 410].includes(status)); return true;
+ });
+ assert.equal(requests, 1);
+ }
+});
+test("non-JSON transcription errors preserve HTTP status and retry classification", async () => {
+ for (const status of [401, 429, 503]) {
+ const {transcribeAudio, PermanentTranscriptionError} = await load("src/services/transcriber.ts", {obsidian: {requestUrl: async options => options.method === "GET"
+ ? {status: 200, arrayBuffer: new ArrayBuffer(2)}
+ : {status, get json(){throw new SyntaxError("Synthetic non-JSON body");}}}});
+ await assert.rejects(transcribeAudio("https://example.com/audio.mp3", "synthetic"), error => {
+ assert.match(error.message, new RegExp(`HTTP ${status}`));
+ assert.equal(error instanceof PermanentTranscriptionError, status === 401); return true;
+ });
+ }
+});
+test("release checks later existing assets before uploading an earlier missing asset", () => {
+ const f = releaseFixture(); const result = f.run(["1.0.0"], {EXISTING_RELEASE: "yes", MISSING_ASSET: "main.js", MISMATCH_ASSET: "manifest.json"});
+ assert.notEqual(result.status, 0); assert.match(result.stderr, /existing release asset manifest.json does not match/);
+ assert.doesNotMatch(readFileSync(f.log, "utf8"), /release upload|release create/);
+});
+test("article image Markdown escapes alt delimiters and URL parentheses", async () => {
+ const body = "Synthetic article content for escaped image extraction. ".repeat(30);
+ const {extractFromURL} = await load("src/services/extractor.ts", {obsidian: {requestUrl: async () => ({text: `<html><head><title>Article</title></head><body><article><p>${body}</p><img src="../image(1).png" alt="Synthetic [image] and &#92; path"><p>${body}</p></article></body></html>`})}});
+ const article = await extractFromURL("https://example.com/news/item");
+ assert.ok(article.content.includes(String.raw`![Synthetic \[image\] and \\ path](https://example.com/image%281%29.png)`), article.content);
 });

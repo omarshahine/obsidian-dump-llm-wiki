@@ -123,7 +123,11 @@ if ASSETS="$(gh api "repos/{owner}/{repo}/releases/tags/$VERSION" --jq '.assets[
         echo "error: existing release asset $asset does not match the local build or has no digest" >&2
         exit 1
       fi
-    else
+    fi
+  done
+  # Validate every existing asset before mutating the release.
+  for asset in main.js manifest.json styles.css; do
+    if ! echo "$ASSETS" | cut -f1 | grep -Fxq "$asset"; then
       gh release upload "$VERSION" "$asset"
     fi
   done
