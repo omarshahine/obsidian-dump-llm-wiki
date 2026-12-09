@@ -46,7 +46,7 @@ test("push CI groups are unique while PR groups remain ref based", () => {
  assert.match(workflow, /group:.*github.event_name.*github.ref.*github.run_id/);
 });
 
-const obsidian = {parseYaml: text => ({source: text.match(/^source: [\"\x27]?(.*?)[\"\x27]?$/m)?.[1]}), Plugin: class {}, Modal: class {}, PluginSettingTab: class {}, Notice: class {}, TFile: class {}, normalizePath: x => x};
+const obsidian = {parseYaml: text => ({dump_synthesis: text.match(/^dump_synthesis: (.*)$/m)?.[1], source: text.match(/^source: [\"\x27]?(.*?)[\"\x27]?$/m)?.[1]}), Plugin: class {}, Modal: class {}, PluginSettingTab: class {}, Notice: class {}, TFile: class {}, normalizePath: x => x};
 async function plugin() {const {default: Plugin} = await load("src/main.ts", {obsidian}); const p = new Plugin(); p.app = {vault: {on: () => {}}}; p.registerEvent = () => {}; p.registerInterval = () => {}; return p;}
 test("disabled startup processing registers no timer", async () => {
  const p = await plugin(); p.settings = {autoProcessDelay: 0};
@@ -393,7 +393,7 @@ test("unpromoted lazy image attributes replace empty and placeholder sources", a
 });
 
 test("an interrupted inbox move resumes synthesis when the raw file already exists", async () => {
- const p = await plugin(); const inbox = {path: "Dump/inbox/capture.md"}, raw = {path: "Dump/raw/capture.md"};
+ const p = await plugin(); const inbox = {path: "Dump/inbox/capture.md"}, raw = {path: "Dump/raw/capture.md", stat: {mtime: 1, size: 100}};
  let rawContent = '---\nsource: "https://example.com/article"\nstatus: raw\n---\nSynthetic article';
  let inboxExists = true, syntheses = 0;
  p.settings = {dumpFolder: "Dump", apiKey: "synthetic"};
@@ -402,11 +402,12 @@ test("an interrupted inbox move resumes synthesis when the raw file already exis
  getFileByPath: path => path === raw.path ? raw : inboxExists ? inbox : null,
  cachedRead: async () => rawContent.replace("status: raw", "status: inbox"),
  adapter: {exists: async path => path === raw.path},
+ process: async (file, fn) => {rawContent = fn(rawContent);},
  modify: async (file, content) => {assert.equal(file, raw); rawContent = content;},
  trash: async file => {assert.equal(file, inbox); inboxExists = false;},
  getMarkdownFiles: () => [raw]
  }};
- p.agent = {clear(){}, run: async message => {assert.match(message, /Dump\/raw\/capture.md/); syntheses++;}};
+ p.agent = {clear(){}, run: async message => {assert.match(message, /Dump\/raw\/capture.md/); syntheses++; return true;}};
  await p.processInboxFile(inbox);
  assert.equal(syntheses, 1); assert.equal(inboxExists, false);
  assert.match(rawContent, /status: raw/); assert.match(rawContent, /Synthetic article/);
@@ -420,7 +421,7 @@ test("repeat sources skip synthesis while raw source reads are indexed", async (
  const bodyOnly = {path: "Dump/raw/body.md", stat: {mtime: 1, size: 100}};
  let reads = 0, syntheses = 0, trashed = 0;
  const files = new Map([[raw.path, raw], [bodyOnly.path, bodyOnly]]);
- const contents = new Map([[raw.path, `---\nsource: "${url}"\nstatus: raw\n---`], [bodyOnly.path, `---\nsource: "https://example.com/other"\n---\nsource: "https://example.com/body"`]]);
+ const contents = new Map([[raw.path, `---\nsource: "${url}"\ndump_synthesis: complete\nstatus: raw\n---`], [bodyOnly.path, `---\nsource: "https://example.com/other"\n---\nsource: "https://example.com/body"`]]);
  p.settings = {dumpFolder: "Dump", apiKey: "synthetic"};
  p.ensureDumpFolder = p.ensureParentFolder = async () => {}; p.isCliReady = () => false;
  p.app = {vault: {
@@ -439,7 +440,7 @@ test("repeat sources skip synthesis while raw source reads are indexed", async (
  assert.equal(syntheses, 0); assert.equal(trashed, 2); assert.equal(reads, 2);
  await capture("body-reference", "https://example.com/body");
  assert.equal(syntheses, 1); assert.equal(reads, 2);
- contents.set(raw.path, `---\nsource: "https://example.com/edited"\n---`); raw.stat.mtime++;
+ contents.set(raw.path, `---\nsource: "https://example.com/edited"\ndump_synthesis: complete\n---`); raw.stat.mtime++;
  await capture("edited-source", "https://example.com/edited");
  assert.equal(syntheses, 1); assert.equal(reads, 3);
  files.delete(raw.path);
@@ -464,7 +465,7 @@ test("new raw captures prevent later repeats before either CLI or API synthesis"
  const content = contents.get(file.path); files.delete(file.path); file.path = path;
  file.stat = {mtime: 1, size: content.length}; files.set(path, file); contents.set(path, content);
  }}};
- p.agent = {clear(){}, run: async () => {syntheses++;}};
+ p.agent = {clear(){}, run: async () => {syntheses++; return true;}};
  for (const name of ["first", "second", "third"]) {
  const file = {path: `Dump/inbox/${name}.md`}; files.set(file.path, file);
  contents.set(file.path, `---\nsource: "https://example.com/article"\nstatus: inbox\n---`);
@@ -473,4 +474,83 @@ test("new raw captures prevent later repeats before either CLI or API synthesis"
  }
  assert.equal(syntheses, 1); assert.equal(trashed, 2);
  assert.equal([...files.keys()].filter(path => path.startsWith("Dump/raw/")).length, 1);
+});
+
+
+async function captureVault() {
+ const p = await plugin(), files = new Map(), contents = new Map();
+ p.settings = {dumpFolder: "Dump", apiKey: "synthetic"};
+ p.ensureDumpFolder = p.ensureParentFolder = async () => {}; p.isCliReady = () => false; p.setStatus = () => {};
+ let revision = 0;
+ function put(path, content) {const file = {path, stat: {mtime: ++revision, size: content.length}}; files.set(path, file); contents.set(path, content); return file;}
+ p.app = {vault: {
+ getMarkdownFiles: () => [...files.values()], getFileByPath: path => files.get(path),
+ cachedRead: async file => contents.get(file.path),
+ create: async (path, content) => put(path, content),
+ modify: async (file, content) => {contents.set(file.path, content); file.stat = {mtime: ++revision, size: content.length};},
+ process: async (file, fn) => p.app.vault.modify(file, fn(contents.get(file.path))),
+ trash: async file => {files.delete(file.path); contents.delete(file.path);},
+ adapter: {exists: async path => files.has(path)}
+ }, fileManager: {renameFile: async (file, path) => {const content = contents.get(file.path); files.delete(file.path); contents.delete(file.path); file.path = path; files.set(path, file); contents.set(path, content);}}};
+ return {p, files, contents, put};
+}
+
+test("same-day submissions use the actual capture filename without overwriting completed raw", async () => {
+ const {p, files, contents} = await captureVault(); let syntheses = 0;
+ p.agent = {clear(){}, run: async () => {syntheses++; return true;}};
+ await p.runDump("https://example.com/article");
+ const raw = [...files.values()].find(file => file.path.includes("/raw/"));
+ const saved = contents.get(raw.path) + "\nSynthetic retained edit";
+ await p.app.vault.modify(raw, saved);
+ await p.runDump("https://example.com/article");
+ assert.equal(syntheses, 1); assert.equal(contents.get(raw.path), saved);
+});
+
+test("failed synthesis resumes the original raw source on a later capture", async () => {
+ for (const failure of ["throw", "reported"]) {
+ const {p, files, contents, put} = await captureVault(); let attempts = 0;
+ p.agent = {clear(){}, run: async message => {
+ attempts++;
+ if(attempts === 1) {if(failure === "throw") throw Error("synthetic backend failure"); return false;}
+ assert.match(message, /Dump\/raw\/first.md/); return true;
+ }};
+ const first = put("Dump/inbox/first.md", "---\nsource: https://example.com/retry\nstatus: inbox\n---\nOriginal content");
+ try {await p.processInboxFile(first);} catch(error) {assert.match(error.message, /synthetic backend failure/);}
+ const retry = put("Dump/inbox/next-day.md", "---\nsource: https://example.com/retry\nstatus: inbox\n---\nFresh capture");
+ await p.processInboxFile(retry);
+ assert.equal(attempts, 2); assert.equal(files.has(retry.path), false);
+ assert.match(contents.get("Dump/raw/first.md"), /Original content/);
+ assert.match(contents.get("Dump/raw/first.md"), /dump_synthesis: complete/);
+ }
+});
+
+test("unreadable raw entries warn and retry without blocking unrelated or duplicate captures", async () => {
+ const {p, files, contents, put} = await captureVault(); let syntheses = 0, badReads = 0;
+ put("Dump/raw/unreadable.md", "---\nsource: https://example.com/unreadable\n---");
+ put("Dump/raw/complete.md", "---\nsource: https://example.com/complete\ndump_synthesis: complete\n---");
+ const read = p.app.vault.cachedRead;
+ p.app.vault.cachedRead = async file => {if(file.path.endsWith("unreadable.md")) {badReads++; throw Error("synthetic read failure");} return read(file);};
+ p.agent = {clear(){}, run: async () => {syntheses++; return true;}};
+ for(const url of ["https://example.com/unrelated", "https://example.com/complete"]) {
+ const file = put("Dump/inbox/capture.md", `---\nsource: ${url}\nstatus: inbox\n---`);
+ await p.processInboxFile(file);
+ }
+ assert.equal(syntheses, 1); assert.equal(badReads, 2);
+ assert.equal(files.has("Dump/inbox/capture.md"), false);
+});
+
+
+test("agent completion distinguishes success, API errors, cancellation and iteration exhaustion", async () => {
+ for (const mode of ["success", "error", "abort", "limit"]) {
+ let loop;
+ const {DumpAgentLoop} = await load("src/agent/loop.ts", {
+ "../api/client": {sendMessage: async () => {
+ if(mode === "error") throw Error("synthetic API failure");
+ if(mode === "abort") loop.abort();
+ return {content: mode === "limit" ? [{type: "tool_use", id: "call", name: "tool", input: {}}] : [{type: "text", text: "done"}]};
+ }}, "../api/openai": {clearOpenAIState() {}}, "../tools/executor": {executeTool: async () => ({result: "done", isError: false})}});
+ loop = new DumpAgentLoop({}, {maxIterations: 1});
+ const succeeded = await loop.run("synthetic", "system", {onThinking(){}, onResponse(){}, onError(){}, onToolCall(){}, onToolResult(){}});
+ assert.equal(succeeded, mode === "success", mode);
+ }
 });

@@ -169,6 +169,7 @@ RULES:
 - Every claim must cite its source: [Source: filename.md]
 - Use [[wikilinks]] for cross-references between wiki pages
 - Check existing wiki pages in ${dumpFolder}/wiki/ before creating new ones. UPDATE existing pages if relevant.
+- When resuming a source already cited by a wiki page, do not increment source_count again.
 - NEVER create near-duplicate pages
 - No H1 headings (Obsidian uses filename as title)
 - Update ${dumpFolder}/wiki/index.md with any new pages

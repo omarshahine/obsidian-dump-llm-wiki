@@ -46,7 +46,7 @@ export class DumpAgentLoop {
     userMessage: string,
     systemPrompt: string,
     callbacks: AgentCallbacks
-  ): Promise<void> {
+  ): Promise<boolean> {
     this.aborted = false;
     this.messages.push({ role: "user", content: userMessage });
     this.pruneHistory();
@@ -54,7 +54,7 @@ export class DumpAgentLoop {
     const maxIterations = this.settings.maxIterations || 25;
 
     for (let i = 0; i < maxIterations; i++) {
-      if (this.aborted) return;
+      if (this.aborted) return false;
 
       callbacks.onThinking();
 
@@ -69,10 +69,10 @@ export class DumpAgentLoop {
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         callbacks.onError(msg);
-        return;
+        return false;
       }
 
-      if (this.aborted) return;
+      if (this.aborted) return false;
 
       const toolCalls: ContentBlock[] = [];
       const textParts: string[] = [];
@@ -98,7 +98,7 @@ export class DumpAgentLoop {
         if (textParts.length > 0) {
           callbacks.onResponse(textParts.join(""));
         }
-        return;
+        return true;
       }
 
       // Execute tool calls and collect results
@@ -136,12 +136,13 @@ export class DumpAgentLoop {
 
       // Append tool results as user message
       this.messages.push({ role: "user", content: resultBlocks });
-      if (this.aborted) return;
+      if (this.aborted) return false;
     }
 
     callbacks.onError(
       `Reached maximum iterations (${maxIterations}). The task may be too complex.`
     );
+    return false;
   }
 
   private pruneHistory(): void {

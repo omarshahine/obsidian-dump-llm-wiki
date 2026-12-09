@@ -20,7 +20,7 @@ Key files:
 
 When given new content to ingest:
 
-1. **Check for duplicates** before any writes: match the URL against the frontmatter source field only in raw/ files (never body text), but exclude the current source file supplied for processing. Only a matching DIFFERENT capture is a duplicate: report that capture and stop without writing anything. If the current raw source already exists, do not create or overwrite it; continue with wiki synthesis.
+1. **Check for duplicates** before any writes: match the URL against the frontmatter source field only in raw/ files (never body text), but exclude the current source file supplied for processing. Only a matching DIFFERENT capture with dump_synthesis: complete is a duplicate: report that capture and stop without writing anything. If the current raw source already exists, do not create or overwrite it; continue with wiki synthesis.
 
 2. **Save the raw source** to raw/YYYY-MM-DD-slug.md (max 60 char slug, kebab-case).
    Use this frontmatter template:
@@ -42,7 +42,7 @@ When given new content to ingest:
    - Filename: topic-slug.md (no date prefix — wiki pages are evergreen)
    - Every factual claim must cite its source: [Source: raw-filename.md]
    - Use [[wikilinks]] for internal links between wiki pages
-   - If a wiki page already exists for this topic, UPDATE it (increment source_count, set last_updated)
+   - If a wiki page already exists for this topic, UPDATE it (increment source_count only if this raw source is not already cited, set last_updated)
    - CRITICAL: Create only 2-4 wiki pages per source. Prefer FEWER, RICHER pages over many thin ones.
    - NEVER create near-duplicate pages (e.g. "great-resignation" and "the-great-resignation" are the same topic)
    - Each wiki page should be substantial (300+ words), not a stub. If a topic only warrants a paragraph, fold it into a broader page.
