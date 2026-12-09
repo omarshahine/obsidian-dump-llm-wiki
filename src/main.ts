@@ -22,45 +22,42 @@ export default class DumpPlugin extends Plugin {
   settings: DumpSettings = DEFAULT_SETTINGS;
   cliStatus: CliStatus = { claude: false, claudePath: "", ghCopilot: false, ghCopilotPath: "" };
   private agent!: DumpAgentLoop;
-  private rawSources = new Map<string, {mtime: number; size: number; source?: string; complete: boolean}>();
+  private rawSources = new Map<string, {mtime: number; size: number; source?: string}>();
 
   private captureSource(content: string): string | undefined {
     const frontmatter = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
     if (!frontmatter) return;
-    try {
-      const source = parseYaml(frontmatter)?.source;
-      return typeof source === "string" ? source : undefined;
-    } catch {
-      return undefined;
-    }
+    const source = parseYaml(frontmatter)?.source;
+    return typeof source === "string" ? source : undefined;
   }
 
-  private async findRawSource(source: string): Promise<{path: string; complete: boolean} | undefined> {
+  private async checkRawSources(source: string): Promise<{match: boolean; uncertain: boolean}> {
     const prefix = normalizePath(`${this.settings.dumpFolder}/raw`) + "/";
     const files = this.app.vault.getMarkdownFiles().filter(file => file.path.startsWith(prefix));
     const paths = new Set(files.map(file => file.path));
     for (const path of this.rawSources.keys()) {
       if (!paths.has(path)) this.rawSources.delete(path);
     }
+    let uncertain = false;
     for (const file of files) {
+      const mtime = file.stat?.mtime ?? 0, size = file.stat?.size ?? 0;
       const cached = this.rawSources.get(file.path);
-      if (!cached || cached.mtime !== file.stat.mtime || cached.size !== file.stat.size) {
+      if (!cached || cached.mtime !== mtime || cached.size !== size) {
         try {
           const content = await this.app.vault.cachedRead(file);
-          const frontmatter = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
-          this.rawSources.set(file.path, {
-            mtime: file.stat.mtime, size: file.stat.size, source: this.captureSource(content),
-            complete: !!frontmatter && parseYaml(frontmatter)?.dump_synthesis === "complete",
-          });
+          this.rawSources.set(file.path, {mtime, size, source: this.captureSource(content)});
         } catch {
           this.rawSources.delete(file.path);
-          new Notice("Dump: Could not read a raw source. It will be checked again next time.");
+          uncertain = true;
         }
       }
     }
-    const matches = [...this.rawSources].filter(([, entry]) => entry.source === source);
-    const match = matches.find(([, entry]) => entry.complete) ?? matches[0];
-    return match ? {path: match[0], complete: match[1].complete} : undefined;
+    return {match: [...this.rawSources.values()].some(entry => entry.source === source), uncertain};
+  }
+
+  private skipCapture(reason: string): void {
+    console.info(`Dump: Skipped ingestion; inbox capture retained. ${reason}`);
+    new Notice(`Dump: Inbox capture retained. ${reason}`);
   }
 
   private lintIntervalId: number | null = null;
@@ -224,7 +221,7 @@ export default class DumpPlugin extends Plugin {
       .toLowerCase()
       .substring(0, 60)
       .replace(/-$/, "");
-    const inboxPath = normalizePath(`${this.settings.dumpFolder}/inbox/${date}-${slug}.md`);
+    const inboxPath = normalizePath(`${this.settings.dumpFolder}/inbox/${date}-${slug}-${globalThis.crypto.randomUUID()}.md`);
     console.log("Dump: Saving to", inboxPath);
 
     const fileContent = [
@@ -242,13 +239,7 @@ export default class DumpPlugin extends Plugin {
 
     try {
       await this.ensureParentFolder(inboxPath);
-      // If file already exists (re-dump of same URL), overwrite it
-      const existing = this.app.vault.getFileByPath(inboxPath);
-      if (existing) {
-        await this.app.vault.modify(existing, fileContent);
-      } else {
-        await this.app.vault.create(inboxPath, fileContent);
-      }
+      await this.app.vault.create(inboxPath, fileContent);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       console.error("Dump: Failed to create file:", msg);
@@ -567,115 +558,67 @@ export default class DumpPlugin extends Plugin {
 
     let content = await this.app.vault.cachedRead(current);
     if (!content.includes("status: inbox")) return;
-    const inboxPath = current.path;
-    const inboxContent = content;
-    const inboxMtime = current.stat?.mtime;
-    const inboxSize = current.stat?.size;
-    const trashUnchangedInbox = async () => {
-      const latest = this.app.vault.getFileByPath(inboxPath);
-      if (latest !== current) return;
-      const latestContent = await this.app.vault.cachedRead(latest);
-      if (latestContent === inboxContent && latest.stat?.mtime === inboxMtime && latest.stat?.size === inboxSize) {
-        await this.app.vault.trash(latest, true);
-      }
-    };
-
 
     console.log(`Dump: Processing ${current.basename}`);
 
     const source = this.captureSource(content);
-    const existingSource = source ? await this.findRawSource(source) : undefined;
-    const rawPath = existingSource?.path ?? normalizePath(current.path.replace("/inbox/", "/raw/"));
-    if (existingSource?.complete) {
-      await trashUnchangedInbox();
-      new Notice("Source already captured. Skipped duplicate.");
-      return;
-    }
-    let actualRawPath = rawPath;
-    const retainedInbox = !!existingSource;
-    if (!existingSource) {
-      if (source && isPodcastURL(source) && !content.includes("\n## Transcript\n")) {
-        const host = new URL(source).hostname;
-        const supportsTranscription = host === "podcasts.apple.com" || host.endsWith(".podcasts.apple.com");
-        if (!supportsTranscription || !this.settings.openaiApiKey) {
-          new Notice(!supportsTranscription
-            ? "Transcription is unavailable for this podcast host. Continuing with agent processing."
-            : "Configure the transcription API key for audio transcription. Continuing with agent processing.");
-        } else {
-          let episode;
-          try {
-            episode = await resolveApplePodcastsURL(source);
-          } catch (error) {
-            if (!(error instanceof PodcastResolutionUnavailableError)) throw error;
-            new Notice("Podcast audio could not be resolved. Continuing with agent processing.");
-          }
-          if (episode) {
-            try {
-              const transcript = await transcribeAudio(episode.audioUrl, this.settings.openaiApiKey, this.settings.whisperModel);
-              content += `\n\n## Transcript\n\n${transcript}`;
-              await this.app.vault.modify(current, content);
-            } catch (error) {
-              if (!(error instanceof PermanentTranscriptionError)) throw error;
-              new Notice("Audio transcription is unavailable. Continuing with agent processing.");
-            }
-          }
-        }
-      }
-
-      if (source && isPodcastURL(source) && !content.includes("\n## Transcript\n")
-        && !content.includes("Extract and ingest:")) {
-        content += `\n\nExtract and ingest: ${source}`;
-        await this.app.vault.modify(current, content);
-      }
-
-      // Move inbox -> raw, handling all edge cases
-      try {
-        // Check if raw file already exists (using adapter for reliable check)
-        const adapter = this.app.vault.adapter;
-        let suffix = 2;
-        while (await adapter.exists(actualRawPath)) {
-          actualRawPath = rawPath.replace(/\.md$/, `-${suffix++}.md`);
-        }
-        await this.ensureParentFolder(actualRawPath);
-        try {
-          await this.app.fileManager.renameFile(current, actualRawPath);
-        } catch {
-          // Preserve the inbox if copying to the allocated destination fails.
-          await this.app.vault.create(actualRawPath, content.replace("status: inbox", "status: raw"));
-          await this.app.vault.trash(current, true);
-        }
-        const movedFile = this.app.vault.getFileByPath(actualRawPath);
-        if (movedFile) {
-          await this.app.vault.process(movedFile, data => data.replace("status: inbox", "status: raw"));
-        }
-      } catch (e) {
-        throw e;
-      }
-    }
-
-    const processedRaw = this.app.vault.getFileByPath(actualRawPath);
-    const processedContent = processedRaw ? await this.app.vault.cachedRead(processedRaw) : undefined;
-    const processedMtime = processedRaw?.stat?.mtime;
-    const processedSize = processedRaw?.stat?.size;
-    const finishSynthesis = async () => {
-      let marked = false;
-      if (processedRaw && this.app.vault.getFileByPath(actualRawPath) === processedRaw) {
-        await this.app.vault.process(processedRaw, data => {
-          if (this.app.vault.getFileByPath(actualRawPath) !== processedRaw
-            || data !== processedContent || this.captureSource(data) !== source
-            || processedRaw.stat?.mtime !== processedMtime || processedRaw.stat?.size !== processedSize) return data;
-          marked = true;
-          return data.replace(/^(---\r?\n)([\s\S]*?)(\r?\n---)/, (_, open, fields, close) =>
-            open + fields.replace(/^dump_synthesis:.*(?:\r?\n|$)/gm, "") + "\ndump_synthesis: complete" + close);
-        });
-      }
-      this.rawSources.delete(actualRawPath);
-      if (!marked) {
-        new Notice("Dump: The raw source changed during processing. Completion was not recorded.");
+    if (source) {
+      const {match, uncertain} = await this.checkRawSources(source);
+      if (match || uncertain) {
+        this.skipCapture(match
+          ? "A raw copy of this source already exists; its ingest state is not inferred."
+          : "A raw source could not be read, so duplicate status is uncertain.");
         return;
       }
-      if (retainedInbox) await trashUnchangedInbox();
-    };
+    }
+    if (source && isPodcastURL(source) && !content.includes("\n## Transcript\n")) {
+      const host = new URL(source).hostname;
+      const supportsTranscription = host === "podcasts.apple.com" || host.endsWith(".podcasts.apple.com");
+      if (!supportsTranscription || !this.settings.openaiApiKey) {
+        new Notice(!supportsTranscription
+          ? "Transcription is unavailable for this podcast host. Continuing with agent processing."
+          : "Configure the transcription API key for audio transcription. Continuing with agent processing.");
+      } else {
+        let episode;
+        try {
+          episode = await resolveApplePodcastsURL(source);
+        } catch (error) {
+          if (!(error instanceof PodcastResolutionUnavailableError)) throw error;
+          new Notice("Podcast audio could not be resolved. Continuing with agent processing.");
+        }
+        if (episode) {
+          try {
+            const transcript = await transcribeAudio(episode.audioUrl, this.settings.openaiApiKey, this.settings.whisperModel);
+            content += `\n\n## Transcript\n\n${transcript}`;
+          } catch (error) {
+            if (!(error instanceof PermanentTranscriptionError)) throw error;
+            new Notice("Audio transcription is unavailable. Continuing with agent processing.");
+          }
+        }
+      }
+    }
+
+    if (source && isPodcastURL(source) && !content.includes("\n## Transcript\n")
+      && !content.includes("Extract and ingest:")) {
+      content += `\n\nExtract and ingest: ${source}`;
+    }
+
+    // Determine where the raw file should go
+    const rawPath = normalizePath(current.path.replace("/inbox/", "/raw/"));
+
+    // Copy the capture. Keep the inbox even if the backend fails or its outcome is unclear.
+    let actualRawPath = rawPath;
+    let suffix = 2;
+    const adapter = this.app.vault.adapter;
+    if (!source && await adapter.exists(rawPath)) {
+      this.skipCapture("A raw copy of this capture already exists; processing was skipped.");
+      return;
+    }
+    while (await adapter.exists(actualRawPath)) {
+      actualRawPath = rawPath.replace(/\.md$/, `-${suffix++}.md`);
+    }
+    await this.ensureParentFolder(actualRawPath);
+    await this.app.vault.create(actualRawPath, content.replace("status: inbox", "status: raw"));
 
     // Run the AI processing
     if (this.isCliReady()) {
@@ -689,11 +632,11 @@ export default class DumpPlugin extends Plugin {
           allowedTools: ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "WebFetch"],
         });
         if (result.success) {
-          await finishSynthesis();
           this.setStatus("Done.");
           return;
         }
-        console.error("Dump: CLI failed, falling back to API:", result.output);
+        this.skipCapture("The CLI outcome is uncertain; the saved raw copy was kept for review.");
+        return;
       }
     }
 
@@ -722,10 +665,9 @@ export default class DumpPlugin extends Plugin {
     await this.ensureDumpFolder();
     this.agent.clear();
 
-    const succeeded = await this.agent.run(agentMessage, INGEST_PROMPT, this.buildCallbacks(
+    await this.agent.run(agentMessage, INGEST_PROMPT, this.buildCallbacks(
       () => {}
-    ), true);
-    if (succeeded === true) await finishSynthesis();
+    ));
   }
 
   // ─── Scheduled Lint ───────────────────────────────────────────────────
