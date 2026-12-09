@@ -183,7 +183,9 @@ function fromResponsesOutput(data: Record<string, unknown>): UnifiedResponse {
     }
   }
 
-  const stopReason = hasToolCalls ? "tool_use" : "end_turn";
+  const stopReason = data.status === "incomplete" ? "max_tokens"
+    : data.status && data.status !== "completed" ? String(data.status)
+    : hasToolCalls ? "tool_use" : "end_turn";
   const usage = data.usage as
     | { input_tokens?: number; output_tokens?: number }
     | undefined;

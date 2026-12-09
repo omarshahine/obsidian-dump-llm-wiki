@@ -45,12 +45,15 @@ export class DumpAgentLoop {
   async run(
     userMessage: string,
     systemPrompt: string,
-    callbacks: AgentCallbacks
+    callbacks: AgentCallbacks,
+    requireWikiWrite = false
   ): Promise<boolean> {
     this.aborted = false;
     this.messages.push({ role: "user", content: userMessage });
     this.pruneHistory();
 
+    let wroteWiki = false;
+    let failedWikiWrite = false;
     const maxIterations = this.settings.maxIterations || 25;
 
     for (let i = 0; i < maxIterations; i++) {
@@ -73,8 +76,10 @@ export class DumpAgentLoop {
       }
 
       if (this.aborted) return false;
-      if (response.stopReason === "max_tokens") {
-        callbacks.onError("The response was truncated. Synthesis is incomplete and can be retried.");
+      if (response.stopReason === "max_tokens" || (requireWikiWrite && !["end_turn", "stop", "tool_use"].includes(response.stopReason))) {
+        const partial = response.content.filter(block => block.type === "text").map(block => block.text ?? "").join("");
+        if (requireWikiWrite && partial) callbacks.onResponse(partial);
+        callbacks.onError("The response is incomplete and can be retried.");
         return false;
       }
 
@@ -102,7 +107,7 @@ export class DumpAgentLoop {
         if (textParts.length > 0) {
           callbacks.onResponse(textParts.join(""));
         }
-        return true;
+        return !requireWikiWrite || (wroteWiki && !failedWikiWrite);
       }
 
       // Execute tool calls and collect results
@@ -127,6 +132,10 @@ export class DumpAgentLoop {
           );
         } catch (error) {
           result = { result: error instanceof Error ? error.message : String(error), isError: true };
+        }
+        if (["create_file", "update_file"].includes(tc.name ?? "")) {
+          if (result.isError) failedWikiWrite = true;
+          else if (typeof tc.input?.path === "string" && tc.input.path.startsWith(`${this.settings.dumpFolder}/wiki/`)) wroteWiki = true;
         }
         callbacks.onToolResult(tc.name!, result);
 

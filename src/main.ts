@@ -649,17 +649,31 @@ export default class DumpPlugin extends Plugin {
           await this.app.vault.process(movedFile, data => data.replace("status: inbox", "status: raw"));
         }
       } catch (e) {
-        console.error("Dump: Move failed, processing from inbox:", e);
-        actualRawPath = current.path; // Fall back to processing from inbox location
+        throw e;
       }
     }
 
+    const processedRaw = this.app.vault.getFileByPath(actualRawPath);
+    const processedContent = processedRaw ? await this.app.vault.cachedRead(processedRaw) : undefined;
+    const processedMtime = processedRaw?.stat?.mtime;
+    const processedSize = processedRaw?.stat?.size;
     const finishSynthesis = async () => {
-      const rawFile = this.app.vault.getFileByPath(actualRawPath);
-      if (!rawFile) throw new Error("Processed raw source is unavailable.");
-      await this.app.vault.process(rawFile, data => data.replace(/^(---\r?\n)([\s\S]*?)(\r?\n---)/, (_, open, fields, close) =>
-        open + fields.replace(/^dump_synthesis:.*(?:\r?\n|$)/gm, "") + "\ndump_synthesis: complete" + close));
+      let marked = false;
+      if (processedRaw && this.app.vault.getFileByPath(actualRawPath) === processedRaw) {
+        await this.app.vault.process(processedRaw, data => {
+          if (this.app.vault.getFileByPath(actualRawPath) !== processedRaw
+            || data !== processedContent || this.captureSource(data) !== source
+            || processedRaw.stat?.mtime !== processedMtime || processedRaw.stat?.size !== processedSize) return data;
+          marked = true;
+          return data.replace(/^(---\r?\n)([\s\S]*?)(\r?\n---)/, (_, open, fields, close) =>
+            open + fields.replace(/^dump_synthesis:.*(?:\r?\n|$)/gm, "") + "\ndump_synthesis: complete" + close);
+        });
+      }
       this.rawSources.delete(actualRawPath);
+      if (!marked) {
+        new Notice("Dump: The raw source changed during processing. Completion was not recorded.");
+        return;
+      }
       if (retainedInbox) await trashUnchangedInbox();
     };
 
@@ -710,7 +724,7 @@ export default class DumpPlugin extends Plugin {
 
     const succeeded = await this.agent.run(agentMessage, INGEST_PROMPT, this.buildCallbacks(
       () => {}
-    ));
+    ), true);
     if (succeeded === true) await finishSynthesis();
   }
 

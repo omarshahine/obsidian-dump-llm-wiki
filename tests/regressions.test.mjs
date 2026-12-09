@@ -605,3 +605,57 @@ test("CLI success marks the original raw complete and repeat captures skip both 
  assert.match(contents.get("Dump/raw/first.md"), /dump_synthesis: complete/);
  assert.equal(files.has("Dump/inbox/repeat.md"), false);
 });
+
+
+test("provider-shaped incomplete OpenAI output cannot complete synthesis", async () => {
+ const {sendOpenAIMessage} = await load("src/api/openai.ts", {obsidian: {requestUrl: async () => ({status: 200, json: {
+ status: "incomplete", incomplete_details: {reason: "max_output_tokens"}, output: [{type: "message", content: [{type: "output_text", text: "Partial synthetic answer"}]}]
+ }})}});
+ const {DumpAgentLoop} = await load("src/agent/loop.ts", {"../api/client": {sendMessage: (...args) => sendOpenAIMessage(...args)}, "../api/openai": {clearOpenAIState(){}}});
+ const loop = new DumpAgentLoop({}, {apiKey: "synthetic"}); const partial = [];
+ const result = await loop.run("synthetic", "system", {onThinking(){}, onResponse: text => partial.push(text), onError(){}, onToolCall(){}, onToolResult(){}}, true);
+ assert.equal(result, false); assert.deepEqual(partial, ["Partial synthetic answer"]);
+});
+
+test("ingest requires a successful wiki write and rejects a failed write before final text", async () => {
+ for(const mode of ["failed-write", "no-write", "success"]) {
+ let calls = 0;
+ const {DumpAgentLoop} = await load("src/agent/loop.ts", {
+ "../api/client": {sendMessage: async () => ({stopReason: "end_turn", content: mode !== "no-write" && calls++ === 0
+ ? [{type: "tool_use", id: "write", name: "create_file", input: {path: "Dump/wiki/topic.md", content: "Synthetic wiki"}}]
+ : [{type: "text", text: "Finished or could not write"}]})},
+ "../api/openai": {clearOpenAIState(){}}, "../tools/executor": {executeTool: async () => ({result: "synthetic", isError: mode === "failed-write"})}
+ });
+ const loop = new DumpAgentLoop({}, {dumpFolder: "Dump"});
+ const result = await loop.run("synthetic", "system", {onThinking(){}, onResponse(){}, onError(){}, onToolCall(){}, onToolResult(){}}, true);
+ assert.equal(result, mode === "success", mode);
+ }
+});
+
+test("completion never marks a replaced or edited raw source and retains the inbox", async () => {
+ for(const change of ["replace", "edit"]) {
+ const {p, files, contents, put} = await captureVault();
+ const rawContent = "---\nsource: https://example.com/original\nstatus: raw\n---\nOriginal raw";
+ const raw = put("Dump/raw/original.md", rawContent);
+ const inbox = put("Dump/inbox/retry.md", rawContent.replace("status: raw", "status: inbox"));
+ p.agent = {clear(){}, run: async () => {
+ if(change === "replace") put(raw.path, rawContent);
+ else await p.app.vault.modify(raw, rawContent.replace("example.com/original", "example.com/changed"));
+ return true;
+ }};
+ await p.processInboxFile(inbox);
+ assert.doesNotMatch(contents.get(raw.path), /dump_synthesis: complete/);
+ assert.equal(files.has(inbox.path), true);
+ }
+});
+
+test("failed raw rename and copy leave the inbox pending without synthesis", async () => {
+ const {p, files, contents, put} = await captureVault(); let syntheses = 0;
+ const inbox = put("Dump/inbox/pending.md", "---\nsource: https://example.com/pending\nstatus: inbox\n---");
+ p.app.fileManager.renameFile = async () => {throw Error("synthetic rename failure");};
+ p.app.vault.create = async () => {throw Error("synthetic copy failure");};
+ p.agent = {clear(){}, run: async () => {syntheses++; return true;}};
+ await assert.rejects(p.processInboxFile(inbox), /synthetic copy failure/);
+ assert.equal(syntheses, 0); assert.equal(files.has(inbox.path), true);
+ assert.doesNotMatch(contents.get(inbox.path), /dump_synthesis: complete/);
+});
