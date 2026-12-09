@@ -1,4 +1,4 @@
-import { Plugin, Notice, normalizePath, TFile } from "obsidian";
+import { Plugin, Notice, normalizePath, TFile, parseYaml } from "obsidian";
 import type { DumpSettings, CliStatus, InputType, AgentCallbacks } from "./types";
 import { DEFAULT_SETTINGS } from "./types";
 import { DumpSettingTab } from "./settings";
@@ -22,6 +22,40 @@ export default class DumpPlugin extends Plugin {
   settings: DumpSettings = DEFAULT_SETTINGS;
   cliStatus: CliStatus = { claude: false, claudePath: "", ghCopilot: false, ghCopilotPath: "" };
   private agent!: DumpAgentLoop;
+  private rawSources = new Map<string, {mtime: number; size: number; source?: string}>();
+
+  private captureSource(content: string): string | undefined {
+    const frontmatter = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
+    if (!frontmatter) return;
+    try {
+      const source = parseYaml(frontmatter)?.source;
+      return typeof source === "string" ? source : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async hasDuplicateSource(source: string, rawPath: string): Promise<boolean> {
+    const prefix = normalizePath(`${this.settings.dumpFolder}/raw`) + "/";
+    const files = this.app.vault.getMarkdownFiles().filter(file => file.path.startsWith(prefix));
+    const paths = new Set(files.map(file => file.path));
+    for (const path of this.rawSources.keys()) {
+      if (!paths.has(path)) this.rawSources.delete(path);
+    }
+    for (const file of files) {
+      // The corresponding raw file belongs to this capture, including interrupted moves.
+      if (file.path === rawPath) continue;
+      const cached = this.rawSources.get(file.path);
+      if (!cached || cached.mtime !== file.stat.mtime || cached.size !== file.stat.size) {
+        const content = await this.app.vault.cachedRead(file);
+        this.rawSources.set(file.path, {
+          mtime: file.stat.mtime, size: file.stat.size, source: this.captureSource(content),
+        });
+      }
+    }
+    return [...this.rawSources].some(([path, entry]) => path !== rawPath && entry.source === source);
+  }
+
   private lintIntervalId: number | null = null;
   private statusBarEl!: HTMLElement;
 
@@ -529,7 +563,13 @@ export default class DumpPlugin extends Plugin {
 
     console.log(`Dump: Processing ${current.basename}`);
 
-    const source = content.match(/^source: "(.*)"$/m)?.[1];
+    const source = this.captureSource(content);
+    const rawPath = normalizePath(current.path.replace("/inbox/", "/raw/"));
+    if (source && await this.hasDuplicateSource(source, rawPath)) {
+      await this.app.vault.trash(current, true);
+      new Notice("Source already captured. Skipped duplicate.");
+      return;
+    }
     if (source && isPodcastURL(source) && !content.includes("\n## Transcript\n")) {
       const host = new URL(source).hostname;
       const supportsTranscription = host === "podcasts.apple.com" || host.endsWith(".podcasts.apple.com");
@@ -563,9 +603,6 @@ export default class DumpPlugin extends Plugin {
       content += `\n\nExtract and ingest: ${source}`;
       await this.app.vault.modify(current, content);
     }
-
-    // Determine where the raw file should go
-    const rawPath = normalizePath(current.path.replace("/inbox/", "/raw/"));
 
     // Move inbox -> raw, handling all edge cases
     let actualRawPath = rawPath;

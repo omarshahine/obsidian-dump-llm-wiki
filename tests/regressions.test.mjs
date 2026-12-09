@@ -39,13 +39,14 @@ test("ingest checks duplicates before saving and stops on a match", async () => 
  const {INGEST_PROMPT} = await load("src/agent/prompts.ts");
  assert.ok(INGEST_PROMPT.indexOf("**Check for duplicates**") < INGEST_PROMPT.indexOf("**Save the raw source**"));
  assert.match(INGEST_PROMPT, /stop/i);
+ assert.match(INGEST_PROMPT, /frontmatter source field only/);
 });
 test("push CI groups are unique while PR groups remain ref based", () => {
  const workflow = source(".github/workflows/ci.yml");
  assert.match(workflow, /group:.*github.event_name.*github.ref.*github.run_id/);
 });
 
-const obsidian = {Plugin: class {}, Modal: class {}, PluginSettingTab: class {}, Notice: class {}, TFile: class {}, normalizePath: x => x};
+const obsidian = {parseYaml: text => ({source: text.match(/^source: [\"\x27]?(.*?)[\"\x27]?$/m)?.[1]}), Plugin: class {}, Modal: class {}, PluginSettingTab: class {}, Notice: class {}, TFile: class {}, normalizePath: x => x};
 async function plugin() {const {default: Plugin} = await load("src/main.ts", {obsidian}); const p = new Plugin(); p.app = {vault: {on: () => {}}}; p.registerEvent = () => {}; p.registerInterval = () => {}; return p;}
 test("disabled startup processing registers no timer", async () => {
  const p = await plugin(); p.settings = {autoProcessDelay: 0};
@@ -409,4 +410,67 @@ test("an interrupted inbox move resumes synthesis when the raw file already exis
  await p.processInboxFile(inbox);
  assert.equal(syntheses, 1); assert.equal(inboxExists, false);
  assert.match(rawContent, /status: raw/); assert.match(rawContent, /Synthetic article/);
+});
+
+
+test("repeat sources skip synthesis while raw source reads are indexed", async () => {
+ const p = await plugin();
+ const url = "https://example.com/repeat";
+ const raw = {path: "Dump/raw/original.md", stat: {mtime: 1, size: 100}};
+ const bodyOnly = {path: "Dump/raw/body.md", stat: {mtime: 1, size: 100}};
+ let reads = 0, syntheses = 0, trashed = 0;
+ const files = new Map([[raw.path, raw], [bodyOnly.path, bodyOnly]]);
+ const contents = new Map([[raw.path, `---\nsource: "${url}"\nstatus: raw\n---`], [bodyOnly.path, `---\nsource: "https://example.com/other"\n---\nsource: "https://example.com/body"`]]);
+ p.settings = {dumpFolder: "Dump", apiKey: "synthetic"};
+ p.ensureDumpFolder = p.ensureParentFolder = async () => {}; p.isCliReady = () => false;
+ p.app = {vault: {
+ getMarkdownFiles: () => [...files.values()], getFileByPath: path => files.get(path),
+ cachedRead: async file => {if(file.path.includes("/raw/")) reads++; return contents.get(file.path);},
+ trash: async file => {trashed++; files.delete(file.path);}, modify: async () => {}, process: async () => {},
+ adapter: {exists: async () => false}
+ }, fileManager: {renameFile: async () => {}}};
+ p.agent = {clear(){}, run: async () => {syntheses++;}};
+ async function capture(name, source) {
+ const file = {path: `Dump/inbox/${name}.md`}; files.set(file.path, file);
+ contents.set(file.path, `---\nsource: "${source}"\nstatus: inbox\n---`);
+ await p.processInboxFile(file);
+ }
+ await capture("repeat-one", url); await capture("repeat-two", url);
+ assert.equal(syntheses, 0); assert.equal(trashed, 2); assert.equal(reads, 2);
+ await capture("body-reference", "https://example.com/body");
+ assert.equal(syntheses, 1); assert.equal(reads, 2);
+ contents.set(raw.path, `---\nsource: "https://example.com/edited"\n---`); raw.stat.mtime++;
+ await capture("edited-source", "https://example.com/edited");
+ assert.equal(syntheses, 1); assert.equal(reads, 3);
+ files.delete(raw.path);
+ await capture("deleted-source", url);
+ assert.equal(syntheses, 2);
+});
+
+
+test("new raw captures prevent later repeats before either CLI or API synthesis", async () => {
+ const p = await plugin();
+ const files = new Map(), contents = new Map();
+ let syntheses = 0, trashed = 0;
+ p.settings = {dumpFolder: "Dump", apiKey: "synthetic"};
+ p.ensureDumpFolder = p.ensureParentFolder = async () => {}; p.isCliReady = () => false;
+ p.app = {vault: {
+ getMarkdownFiles: () => [...files.values()], getFileByPath: path => files.get(path),
+ cachedRead: async file => contents.get(file.path),
+ trash: async file => {trashed++; files.delete(file.path);},
+ process: async (file, fn) => contents.set(file.path, fn(contents.get(file.path))),
+ adapter: {exists: async path => files.has(path)}
+ }, fileManager: {renameFile: async (file, path) => {
+ const content = contents.get(file.path); files.delete(file.path); file.path = path;
+ file.stat = {mtime: 1, size: content.length}; files.set(path, file); contents.set(path, content);
+ }}};
+ p.agent = {clear(){}, run: async () => {syntheses++;}};
+ for (const name of ["first", "second", "third"]) {
+ const file = {path: `Dump/inbox/${name}.md`}; files.set(file.path, file);
+ contents.set(file.path, `---\nsource: "https://example.com/article"\nstatus: inbox\n---`);
+ if (name === "third") p.isCliReady = () => {throw Error("duplicate reached CLI selection");};
+ await p.processInboxFile(file);
+ }
+ assert.equal(syntheses, 1); assert.equal(trashed, 2);
+ assert.equal([...files.keys()].filter(path => path.startsWith("Dump/raw/")).length, 1);
 });
