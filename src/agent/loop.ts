@@ -73,6 +73,10 @@ export class DumpAgentLoop {
       }
 
       if (this.aborted) return false;
+      if (response.stopReason === "max_tokens") {
+        callbacks.onError("The response was truncated. Synthesis is incomplete and can be retried.");
+        return false;
+      }
 
       const toolCalls: ContentBlock[] = [];
       const textParts: string[] = [];

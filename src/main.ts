@@ -567,6 +567,19 @@ export default class DumpPlugin extends Plugin {
 
     let content = await this.app.vault.cachedRead(current);
     if (!content.includes("status: inbox")) return;
+    const inboxPath = current.path;
+    const inboxContent = content;
+    const inboxMtime = current.stat?.mtime;
+    const inboxSize = current.stat?.size;
+    const trashUnchangedInbox = async () => {
+      const latest = this.app.vault.getFileByPath(inboxPath);
+      if (latest !== current) return;
+      const latestContent = await this.app.vault.cachedRead(latest);
+      if (latestContent === inboxContent && latest.stat?.mtime === inboxMtime && latest.stat?.size === inboxSize) {
+        await this.app.vault.trash(latest, true);
+      }
+    };
+
 
     console.log(`Dump: Processing ${current.basename}`);
 
@@ -574,12 +587,12 @@ export default class DumpPlugin extends Plugin {
     const existingSource = source ? await this.findRawSource(source) : undefined;
     const rawPath = existingSource?.path ?? normalizePath(current.path.replace("/inbox/", "/raw/"));
     if (existingSource?.complete) {
-      await this.app.vault.trash(current, true);
+      await trashUnchangedInbox();
       new Notice("Source already captured. Skipped duplicate.");
       return;
     }
     let actualRawPath = rawPath;
-    let retainedInbox = !!existingSource;
+    const retainedInbox = !!existingSource;
     if (!existingSource) {
       if (source && isPodcastURL(source) && !content.includes("\n## Transcript\n")) {
         const host = new URL(source).hostname;
@@ -619,28 +632,21 @@ export default class DumpPlugin extends Plugin {
       try {
         // Check if raw file already exists (using adapter for reliable check)
         const adapter = this.app.vault.adapter;
-        const rawExists = await adapter.exists(rawPath);
-
-        if (rawExists) {
-          // An existing raw capture may contain edits or a partial synthesis. Preserve it.
-          retainedInbox = true;
-        } else {
-          // Normal case: move inbox to raw
-          await this.ensureParentFolder(rawPath);
-          try {
-            await this.app.fileManager.renameFile(current, rawPath);
-          } catch {
-            // renameFile failed — copy content manually
-            try { await this.app.vault.create(rawPath, content.replace("status: inbox", "status: raw")); } catch { /* */ }
-            try { await this.app.vault.trash(current, true); } catch { /* */ }
-          }
-          // Update status
-          const movedFile = this.app.vault.getFileByPath(rawPath);
-          if (movedFile) {
-            try {
-              await this.app.vault.process(movedFile, (data) => data.replace("status: inbox", "status: raw"));
-            } catch { /* */ }
-          }
+        let suffix = 2;
+        while (await adapter.exists(actualRawPath)) {
+          actualRawPath = rawPath.replace(/\.md$/, `-${suffix++}.md`);
+        }
+        await this.ensureParentFolder(actualRawPath);
+        try {
+          await this.app.fileManager.renameFile(current, actualRawPath);
+        } catch {
+          // Preserve the inbox if copying to the allocated destination fails.
+          await this.app.vault.create(actualRawPath, content.replace("status: inbox", "status: raw"));
+          await this.app.vault.trash(current, true);
+        }
+        const movedFile = this.app.vault.getFileByPath(actualRawPath);
+        if (movedFile) {
+          await this.app.vault.process(movedFile, data => data.replace("status: inbox", "status: raw"));
         }
       } catch (e) {
         console.error("Dump: Move failed, processing from inbox:", e);
@@ -654,7 +660,7 @@ export default class DumpPlugin extends Plugin {
       await this.app.vault.process(rawFile, data => data.replace(/^(---\r?\n)([\s\S]*?)(\r?\n---)/, (_, open, fields, close) =>
         open + fields.replace(/^dump_synthesis:.*(?:\r?\n|$)/gm, "") + "\ndump_synthesis: complete" + close));
       this.rawSources.delete(actualRawPath);
-      if (retainedInbox) await this.app.vault.trash(current, true);
+      if (retainedInbox) await trashUnchangedInbox();
     };
 
     // Run the AI processing
